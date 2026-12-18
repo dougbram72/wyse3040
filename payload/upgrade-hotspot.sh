@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 
 if ! dpkg-query -W -f='${Status}' ysfclients 2>/dev/null | grep -q 'ok installed'; then
     set -- debs/ysfclients_*_amd64.deb
-    [ -f "$1" ] || { echo "debs/ysfclients_*_amd64.deb is missing."; exit 1; }
+    [ -f "$1" ] || { echo "ysfclients is not installed: put ysfclients_*_amd64.deb in debs/ (build/build-iso.py caches it in build/work/debs/)."; exit 1; }
     dpkg -i "$1"
     # Fresh package: keep its stock units off until YSF is turned on in the settings.
     systemctl disable --now ysfgateway.service dgidgateway.service 2>/dev/null || true
@@ -28,14 +28,11 @@ done
 # P25Gateway now reads the startup talkgroup from P25Hosts.json; build it from
 # the saved settings (or the payload default) without waiting for an Apply.
 python3 - "$config" <<'PY'
-import json, sys
+import sys
 from pathlib import Path
 sys.path.insert(0, '.')
 import hotspotconf
-v = hotspotconf.load()
-path = Path(sys.argv[1]) / 'P25Hosts.json'
-path.write_text(json.dumps({'reflectors': [{'designator': int(v['tg']), 'name': v['tg_name'],
-    'port': int(v['reflector_port']), 'ipv4': v['reflector_host'], 'ipv6': None}]}, indent=1) + '\n')
+(Path(sys.argv[1]) / 'P25Hosts.json').write_text(hotspotconf.p25_hosts(hotspotconf.load()))
 PY
 # Retire the YSF-only list updater from the first YSF build.
 systemctl disable --now p25-ysf-hosts-update.timer 2>/dev/null || true

@@ -3,7 +3,7 @@ WYSE 3040 P25/YSF HOTSPOT - OLED OPTION
 After installation, log in as root and run p25-hotspot-setup.
 Select the USB serial modem and enter your radio settings. Choose y at the OLED
 prompt if the attached modem supports the OL1 firmware bridge. Select enable to
-start P25, the NEK-Local gateway, and the OLED service (if selected).
+start the selected modes and the OLED service (if selected).
 
 The local read-only web dashboard starts automatically on every installed Wyse.
 Open http://<Wyse-IP-address>:8080/ from your LAN. It displays hotspot status,
@@ -41,8 +41,8 @@ MMDVM-Host listens for both and stays in the mode it last heard for about 10
 seconds (RFModeHang) or 3 seconds after network audio (NetModeHang). Either
 mode can also be turned off.
 
-YSFGateway (from the ysfclients package) links to the startup room at start,
-by default US-NEKRoom (40045). Set your Fusion radio to DN or VW mode with
+YSFGateway (from the ysfclients package) links to the startup room at start;
+with no startup room it stays unlinked until you pick one. Set your Fusion radio to DN or VW mode with
 DG-ID 00. Its Wires-X button lists rooms and links to another one; "Return to
 startup room after" brings the gateway back to the startup room once it has
 been idle that many minutes (0 keeps the chosen room). YSF identifies stations

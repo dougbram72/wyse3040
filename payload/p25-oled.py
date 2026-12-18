@@ -179,7 +179,7 @@ def render(args, call, fonts, links=(None, None)):
     return image
 
 
-def local_ip(target='192.0.2.10'):
+def local_ip(target=''):
     try:
         socket.inet_aton(target)
     except OSError:
@@ -212,15 +212,15 @@ def main():
         settings = json.loads(Path(args.settings).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         settings = {}
-    args.talkgroup = args.talkgroup or str(settings.get('tg', '40046'))
-    args.room = args.room or str(settings.get('tg_name', 'NEK-Local'))
+    args.talkgroup = args.talkgroup or str(settings.get('tg', '10100'))
+    args.room = args.room or str(settings.get('tg_name') or '')
     args.p25 = bool(settings.get('p25_enabled', True))
     args.ysf = bool(settings.get('ysf_enabled', False))
-    reflector = str(settings.get('reflector_host', '192.0.2.10'))
+    reflector = str(settings.get('reflector_host') or '')
     args.broker = args.broker or config.get('MQTT', 'Host', fallback='127.0.0.1')
     args.prefix = args.prefix or config.get('MQTT', 'Name', fallback='host')
     args.callsign = args.callsign or config.get('General', 'Callsign', fallback='N0CALL')
-    tx_hz = config.getint('Modem', 'TXFrequency', fallback=444455000)
+    tx_hz = config.getint('Modem', 'TXFrequency', fallback=438800000)
     args.frequency = args.frequency or f'{tx_hz / 1_000_000:.6f}'.rstrip('0').rstrip('.')
     fixed_ip = args.ip
     args.ip = fixed_ip or local_ip(reflector)

@@ -40,7 +40,8 @@ def main():
     current = hotspotconf.load()
     form = hotspotconf.form_values(current)
 
-    print(f"{current['tg_name']} P25 hotspot | TG {current['tg']} | {current['reflector_host']}:{current['reflector_port']}")
+    where = f"{current['reflector_host']}:{current['reflector_port']}" if current['reflector_host'] else 'reflector list'
+    print(f"{current['callsign']} hotspot | P25 TG {current['tg']} ({where})")
     print("USB serial ports:")
     for number, port in enumerate(ports, 1):
         print(f"  {number}. {port}")
@@ -70,10 +71,20 @@ def main():
         print("Turn on P25, YSF or both.")
     form["p25_enabled"] = "on" if p25 else ""
     form["ysf_enabled"] = "on" if ysf else ""
-    form["nac"] = ask("P25 NAC in hexadecimal", r"[0-9A-Fa-f]{3}", form["nac"]).upper()
+    if p25:
+        form["nac"] = ask("P25 NAC in hexadecimal", r"[0-9A-Fa-f]{3}", form["nac"]).upper()
+        form["tg"] = ask("P25 startup talkgroup (10100 World Wide, 10200 North America, ...)",
+                         r"[1-9][0-9]{0,4}", form["tg"])
+        form["reflector_host"] = ask("Reflector address (blank to use the reflector list)",
+                                     r"|[A-Za-z0-9.-]{1,253}", form["reflector_host"])
+        if form["reflector_host"]:
+            form["reflector_port"] = ask("Reflector UDP port", r"[1-9][0-9]{0,4}", form["reflector_port"] or "41000")
+            form["tg_name"] = ask("Talkgroup name (blank for none)", r"|[A-Za-z0-9][A-Za-z0-9 ._-]{0,15}", form["tg_name"])
+        else:
+            form["reflector_port"] = form["tg_name"] = ""
     if ysf:
-        form["ysf_startup"] = ask("YSF startup room name (e.g. US-NEKRoom)", hotspotconf.YSF_ROOM,
-                                  form["ysf_startup"] or "US-NEKRoom")
+        form["ysf_startup"] = ask("YSF startup room name, e.g. US-JSS-Parrot (blank stays unlinked)",
+                                  r"|" + hotspotconf.YSF_ROOM, form["ysf_startup"])
     advanced = ask("Adjust modem polarity, timing, offsets or levels (y/n)", r"[yYnN]", "n").lower() == "y"
     if advanced:
         for field, (key, pattern) in hotspotconf.MODEM_FIELDS.items():
@@ -89,7 +100,7 @@ def main():
         raise SystemExit("Settings not saved. Run setup again to correct them.")
     print(f"{values['callsign']} / ID {values['radio_id']} | {values['modem']} at {values['baud']} baud")
     print(f"Hotspot RX {values['rx'] / 1_000_000:.6f} MHz / TX {values['tx'] / 1_000_000:.6f} MHz | NAC {values['nac']}")
-    modes = [m for m, on in (("P25 TG " + values["tg"], p25), ("YSF " + values["ysf_startup"], ysf)) if on]
+    modes = [m for m, on in (("P25 TG " + values["tg"], p25), ("YSF " + (values["ysf_startup"] or "unlinked"), ysf)) if on]
     print("Modes: " + " + ".join(modes))
     print("For an external radio, match these frequencies in its codeplug and check PTT polarity before enabling.")
     action = ask("Type enable to save and start, save to keep RF off, or cancel",

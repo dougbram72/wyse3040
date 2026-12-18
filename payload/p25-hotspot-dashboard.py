@@ -50,7 +50,7 @@ HISTORY = 50
 SYSTEM_CGROUP = Path('/sys/fs/cgroup/system.slice')
 
 
-def local_ip(target='192.0.2.10'):
+def local_ip(target=''):
     # Connecting a UDP socket picks the outgoing address without sending anything.
     # Only use the reflector when it is an IPv4 literal, to avoid a DNS lookup per refresh.
     try:
@@ -249,11 +249,13 @@ class Dashboard:
                     'p25_tg': self.p25_tg}
         settings = hotspotconf.load()
         data.update({'services': statuses, 'ip': local_ip(settings['reflector_host']), 'hostname': socket.gethostname(),
-                     'tg': settings['tg'], 'tg_name': settings['tg_name'],
+                     'tg': settings['tg'],
+                     'tg_name': settings.get('tg_name') or p25_names(settings).get(int(settings['tg']), ''),
                      'p25': bool(settings.get('p25_enabled', True)), 'ysf': bool(settings.get('ysf_enabled')),
                      'p25_tg_name': p25_names(settings).get(data['p25_tg'], '') if data['p25_tg'] else '',
                      'ysf_startup': settings.get('ysf_startup', ''),
-                     'reflector': f"{settings['reflector_host']}:{settings['reflector_port']}",
+                     'reflector': (f"{settings['reflector_host']}:{settings['reflector_port']}"
+                                   if settings.get('reflector_host') else 'from reflector list'),
                      'callsign': conf.get('General', 'Callsign', fallback='Unconfigured'),
                      'id': conf.get('General', 'Id', fallback='—'),
                      'rx': conf.get('Modem', 'RXFrequency', fallback='0'),
@@ -354,7 +356,7 @@ def render_parts(data):
         linked = data.get('p25_tg')
         linked = f"TG {linked}" + (f" · {data.get('p25_tg_name')}" if data.get('p25_tg_name') else '') if linked else 'Not linked'
         connection += (f'<div class="service"><span>P25 linked</span><strong>{esc(linked)}</strong></div>'
-                       f'<div class="service"><span>P25 static talkgroup</span><strong>{esc(data["tg"])} · {esc(data["tg_name"])} ({esc(data["reflector"])})</strong></div>')
+                       f'<div class="service"><span>P25 static talkgroup</span><strong>{esc(data["tg"])}{" · " + esc(data["tg_name"]) if data["tg_name"] else ""} ({esc(data["reflector"])})</strong></div>')
     if data.get('ysf'):
         room = data.get('ysf_room')
         connection += (f'<div class="service"><span>YSF room</span><strong>{esc(room) if room else "Not linked"}</strong></div>'
@@ -508,7 +510,8 @@ def p25_names(settings):
             country = f" ({item['country']})" if item.get('country') else ''
             names[item['designator']] = (str(item.get('name') or '') + country).strip()
     try:
-        names[int(settings['tg'])] = settings.get('tg_name', '')
+        if settings.get('tg_name'):
+            names[int(settings['tg'])] = settings['tg_name']
     except (KeyError, ValueError):
         pass
     return names
@@ -665,13 +668,14 @@ def settings_page(form, csrf, errors=None, ports=(), message=''):
             '<section class="panel"><h2>P25</h2>'
             + check('p25_enabled', 'P25 mode')
             + text('tg', 'Startup talkgroup', inputmode='numeric')
-            + text('tg_name', 'Talkgroup name', 'Shown on the dashboard and OLED', maxlength=16)
-            + text('reflector_host', 'Reflector address', 'IPv4 address or hostname')
-            + text('reflector_port', 'Reflector UDP port', inputmode='numeric')
+            + text('tg_name', 'Talkgroup name', 'Optional; blank uses the name from the reflector list', maxlength=16)
+            + text('reflector_host', 'Reflector address',
+                   'Optional; blank uses the reflector list. Fill in for a private or unlisted reflector')
+            + text('reflector_port', 'Reflector UDP port', 'Needed only with an address, usually 41000', inputmode='numeric')
             + '</section>'
             '<section class="panel"><h2>YSF (System Fusion)</h2>'
             + check('ysf_enabled', 'YSF mode', 'Shares the frequency with P25; the modem follows whichever mode it hears')
-            + text('ysf_startup', 'Startup room', 'Room name from the YSF list, e.g. US-NEKRoom. Type to search.',
+            + text('ysf_startup', 'Startup room', 'Room name from the YSF list, e.g. US-JSS-Parrot. Type to search; blank stays unlinked.',
                    list='ysf-rooms', maxlength=16, autocomplete='off', spellcheck='false')
             + f'<datalist id="ysf-rooms">{rooms}</datalist>'
             + text('ysf_revert', 'Return to startup room after (minutes)',

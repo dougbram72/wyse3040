@@ -1,8 +1,8 @@
 {"reflectors": [
- {"designator": "40045", "country": "US", "name": "NEKROOM", "use_xx_prefix": false,
-  "description": "NorthEastKS", "user_count": "000", "port": 42000,
-  "ipv4": "203.0.113.30", "ipv6": null},
- {"designator": "40046", "country": "US", "name": "NEK-LOCAL", "use_xx_prefix": false,
-  "description": "NEK-Local", "user_count": "000", "port": 42000,
-  "ipv4": "198.51.100.20", "ipv6": null}
+ {"designator": "27772", "country": "US", "name": "JSS-PARROT", "use_xx_prefix": false,
+  "description": "Audio Testing", "user_count": "000", "port": 42002,
+  "ipv4": "69.53.72.24", "ipv6": null},
+ {"designator": "22022", "country": "US", "name": "PA PARROT", "use_xx_prefix": false,
+  "description": "YSF Echo Test", "user_count": "000", "port": 42101,
+  "ipv4": "24.229.253.31", "ipv6": null}
 ]}

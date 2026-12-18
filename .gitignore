@@ -4,3 +4,7 @@ payload/debs/
 reference/
 __pycache__/
 *.pyc
+# ISO build downloads and output.
+build/work/
+*.iso
+payload/debs.sha256

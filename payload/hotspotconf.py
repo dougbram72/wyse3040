@@ -16,6 +16,11 @@ from pathlib import Path
 CONFIG = Path(os.environ.get('P25_HOTSPOT_CONFIG', '/etc/p25-hotspot'))
 SETTINGS = CONFIG / 'settings.json'
 RADIO_IDS = CONFIG / 'local-radio-ids.csv'
+# Reflector lists downloaded by p25-hotspot-hosts-update.
+HOSTS = Path(os.environ.get('P25_HOTSPOT_HOSTS', '/var/lib/p25-hotspot-hosts'))
+# Used for a talkgroup with no address of its own until the downloaded list exists
+# (the first minutes after a fresh install).
+P25_SEED = {10100: ('World Wide', 'dvgateway.m1geo.com', 41000)}
 P25_SERVICE = 'p25gateway.service'
 YSF_SERVICE = 'ysfgateway.service'
 SERVICES = ('mmdvmhost.service', P25_SERVICE, YSF_SERVICE)
@@ -26,16 +31,17 @@ MAX_RADIO_IDS = 500
 
 DEFAULTS = {
     'callsign': 'N0CALL', 'radio_id': '1234567', 'duplex': False,
-    'rx': 444455000, 'tx': 444455000, 'nac': '293',
+    'rx': 438800000, 'tx': 438800000, 'nac': '293',
     'modem': '', 'baud': '115200',
     'tx_invert': '1', 'rx_invert': '0', 'ptt_invert': '0', 'tx_delay': '100',
     'rx_offset': '0', 'tx_offset': '0', 'rx_level': '50', 'tx_level': '50',
     'oled': False, 'enabled': False,
-    'tg': '40046', 'tg_name': 'NEK-Local',
-    'reflector_host': '192.0.2.10', 'reflector_port': '41000',
-    'radio_ids': [['1234567', 'N0CALL', '']],
+    # A blank reflector address means "look the talkgroup up in the downloaded list".
+    'tg': '10100', 'tg_name': '',
+    'reflector_host': '', 'reflector_port': '',
+    'radio_ids': [],
     'p25_enabled': True, 'ysf_enabled': False,
-    'ysf_startup': 'US-NEKRoom', 'ysf_revert': '0', 'ysf_tx_level': '50',
+    'ysf_startup': '', 'ysf_revert': '0', 'ysf_tx_level': '50',
 }
 
 # YSF room names as YSFGateway matches them: "CC-Name", at most 16 characters.
@@ -191,7 +197,7 @@ def validate(form, ports, current_modem=''):
 
     rx = _frequency(get('rx'))
     if rx is None:
-        errors['rx'] = 'Enter a frequency in MHz, e.g. 444.455.'
+        errors['rx'] = 'Enter a frequency in MHz, e.g. 438.800.'
     else:
         values['rx'] = rx
     if values['duplex']:
@@ -220,23 +226,28 @@ def validate(form, ports, current_modem=''):
     field('tg', r'[1-9][0-9]{0,4}', 'Enter a talkgroup from 1 to 65535.')
     if 'tg' in values and int(values['tg']) > 65535:
         errors['tg'] = 'Enter a talkgroup from 1 to 65535.'
-    field('tg_name', r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,15}', 'Use up to 16 letters, digits, spaces, dots, dashes or underscores.')
+    field('tg_name', r'(?:[A-Za-z0-9][A-Za-z0-9 ._-]{0,15})?', 'Use up to 16 letters, digits, spaces, dots, dashes or underscores.')
     host = get('reflector_host')
-    if HOSTNAME.fullmatch(host):
+    if host == '' or HOSTNAME.fullmatch(host):
         values['reflector_host'] = host
     else:
-        errors['reflector_host'] = 'Enter an IPv4 address or hostname.'
-    field('reflector_port', r'[1-9][0-9]{0,4}', 'Enter a UDP port from 1 to 65535.')
-    if 'reflector_port' in values and int(values['reflector_port']) > 65535:
-        errors['reflector_port'] = 'Enter a UDP port from 1 to 65535.'
+        errors['reflector_host'] = 'Enter an IPv4 address or hostname, or leave it blank to use the reflector list.'
+    if host:
+        field('reflector_port', r'[1-9][0-9]{0,4}', 'Enter a UDP port from 1 to 65535.')
+        if 'reflector_port' in values and int(values['reflector_port']) > 65535:
+            errors['reflector_port'] = 'Enter a UDP port from 1 to 65535.'
+    else:
+        values['reflector_port'] = ''
+        if ('tg' in values and values['p25_enabled'] and int(values['tg']) not in listed_talkgroups()
+                and 'reflector_host' not in errors):
+            errors['reflector_host'] = (f"TG {values['tg']} is not in the downloaded reflector list. "
+                                        'Enter its address, or pick a listed talkgroup.')
 
     room = get('ysf_startup')
     if room == '' or re.fullmatch(YSF_ROOM, room, re.ASCII):
         values['ysf_startup'] = room
     else:
-        errors['ysf_startup'] = 'Use the room name from the YSF list, e.g. US-NEKRoom (16 characters at most).'
-    if values['ysf_enabled'] and not room and 'ysf_startup' not in errors:
-        errors['ysf_startup'] = 'Enter a startup room for YSF mode.'
+        errors['ysf_startup'] = 'Use the room name from the YSF list, e.g. US-JSS-Parrot (16 characters at most).'
     field('ysf_revert', r'[0-9]{1,4}', 'Enter minutes from 0 to 1440.')
     if 'ysf_revert' in values and int(values['ysf_revert']) > 1440:
         errors['ysf_revert'] = 'Enter minutes from 0 to 1440.'
@@ -268,6 +279,37 @@ def validate(form, ports, current_modem=''):
     return values, errors
 
 
+def listed_talkgroups():
+    """Talkgroups in the downloaded P25 list (tab-separated "tg host port"), plus the seed."""
+    found = set(P25_SEED)
+    try:
+        for line in (HOSTS / 'P25Hosts.txt').read_text(encoding='utf-8').splitlines():
+            first = line.split('\t', 1)[0]
+            if first.isdigit():
+                found.add(int(first))
+    except OSError:
+        pass
+    return found
+
+
+def p25_hosts(values):
+    """Contents of P25Gateway's HostsFile1, which it searches before the downloaded list.
+
+    A startup talkgroup with its own address is listed so that address wins. One with
+    no address is left to the downloaded list, except a seed talkgroup before that
+    list exists."""
+    tg = int(values['tg'])
+    if values.get('reflector_host'):
+        entries = [{'designator': tg, 'name': values.get('tg_name') or f'TG {tg}',
+                    'port': int(values['reflector_port']), 'ipv4': values['reflector_host'], 'ipv6': None}]
+    elif tg in P25_SEED and not (HOSTS / 'P25Hosts.txt').exists():
+        name, host, port = P25_SEED[tg]
+        entries = [{'designator': tg, 'name': name, 'port': port, 'ipv4': host, 'ipv6': None}]
+    else:
+        entries = []
+    return json.dumps({'reflectors': entries}, indent=1) + '\n'
+
+
 def _write(path, contents, mode=0o644):
     pending = path.with_name(path.name + '.new')
     pending.write_text(contents, encoding='ascii')
@@ -289,9 +331,7 @@ def write_files(values):
         _write(CONFIG / target, (CONFIG / template).read_text(encoding='ascii').format(**template_values))
     # P25Gateway searches HostsFile1 (this JSON, copied into its state directory
     # at start) before the downloaded list, so the configured reflector wins.
-    _write(CONFIG / 'P25Hosts.json', json.dumps({'reflectors': [{
-        'designator': int(values['tg']), 'name': values['tg_name'], 'port': int(values['reflector_port']),
-        'ipv4': values['reflector_host'], 'ipv6': None}]}, indent=1) + '\n')
+    _write(CONFIG / 'P25Hosts.json', p25_hosts(values))
     _write(RADIO_IDS, ''.join(','.join(row) + '\n' for row in values['radio_ids']))
     saved = {k: v for k, v in values.items() if k not in ('oled', 'enabled')}
     _write(SETTINGS, json.dumps(saved, indent=2) + '\n')
