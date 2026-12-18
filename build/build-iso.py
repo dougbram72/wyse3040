@@ -9,13 +9,14 @@ Takes the official Debian 13 (trixie) amd64 netinst image and adds:
   (isolinux) and UEFI (GRUB) boot menus.
 
 Every download is checked against the SHA256 published in its index. Needs
-Python 3.9+ and xorriso (Debian/Ubuntu: apt install xorriso python3). On
+Python 3.10+ and xorriso (Debian/Ubuntu: apt install xorriso python3). On
 Windows, run it in Docker; see the README.
 """
 import argparse
 import gzip
 import hashlib
 import lzma
+import os
 import re
 import shutil
 import subprocess
@@ -196,12 +197,27 @@ def resolve(roots, available, on_media):
 
 # --- ISO handling -------------------------------------------------------------
 
+XORRISO = 'xorriso'
+
+
+def _native(path):
+    """A path xorriso understands. On Windows, xorriso is an MSYS2/Cygwin build,
+    which only takes absolute paths in /cygdrive/c/... form."""
+    path = Path(path).resolve()
+    if os.name == 'nt' and path.drive:
+        return '/cygdrive/' + path.drive[0].lower() + path.as_posix()[2:]
+    return str(path)
+
+
 def xorriso(*args):
-    subprocess.run(['xorriso', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    args = [_native(a) if isinstance(a, Path) else a for a in args]
+    result = subprocess.run([XORRISO, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise SystemExit('xorriso failed:\n' + result.stderr[-3000:])
 
 
 def extract(iso, inside, outside):
-    xorriso('-osirrox', 'on', '-indev', str(iso), '-extract', inside, str(outside))
+    xorriso('-osirrox', 'on', '-indev', iso, '-extract', inside, outside)
     outside.chmod(0o644)
     return outside
 
@@ -227,6 +243,14 @@ def patch_isolinux(text):
     return entry + text
 
 
+def patch_speech(text):
+    """Stop the BIOS menu from starting the speech installer after 30 s untouched,
+    so the hotspot entry stays selected until Enter (as in the UEFI menu). The
+    speech entry itself stays in the menu."""
+    return ''.join(line for line in text.splitlines(keepends=True)
+                   if not re.match(r'\s*(timeout|ontimeout|menu autoboot|# timeout)', line))
+
+
 def debian_iso(work, given):
     if given:
         return Path(given)
@@ -244,8 +268,11 @@ def main():
     parser.add_argument('--iso', help='use this Debian 13 amd64 netinst image instead of downloading one')
     parser.add_argument('--work', type=Path, default=ROOT / 'build' / 'work', help='download cache (default build/work)')
     parser.add_argument('--output', type=Path, default=ROOT / 'build' / 'Wyse3040-Hotspot-amd64.iso')
+    parser.add_argument('--xorriso', default='xorriso', help='path to the xorriso program')
     args = parser.parse_args()
-    if not shutil.which('xorriso'):
+    global XORRISO
+    XORRISO = args.xorriso
+    if not shutil.which(XORRISO):
         raise SystemExit('xorriso not found. Install it (apt install xorriso) or build in Docker; see the README.')
     args.work.mkdir(parents=True, exist_ok=True)
 
@@ -272,12 +299,14 @@ def main():
             log(f"  {name} {fields['Version']}")
             download(fields['_base'] + fields['Filename'].removeprefix('./'), cache / filename, fields['SHA256'])
             shutil.copy(cache / filename, debs / filename)
-        (stage / 'debs.sha256').write_text(''.join(f'{file_sha256(p)}  {p.name}\n' for p in sorted(debs.iterdir())))
+        (stage / 'debs.sha256').write_text(''.join(f'{file_sha256(p)}  {p.name}\n' for p in sorted(debs.iterdir())), newline='\n')
 
         grub = temp / 'grub.cfg'
-        grub.write_text(patch_grub(extract(iso, '/boot/grub/grub.cfg', temp / 'grub-original.cfg').read_text()))
+        grub.write_text(patch_grub(extract(iso, '/boot/grub/grub.cfg', temp / 'grub-original.cfg').read_text()), newline='\n')
         txt = temp / 'txt.cfg'
-        txt.write_text(patch_isolinux(extract(iso, '/isolinux/txt.cfg', temp / 'txt-original.cfg').read_text()))
+        txt.write_text(patch_isolinux(extract(iso, '/isolinux/txt.cfg', temp / 'txt-original.cfg').read_text()), newline='\n')
+        speech = temp / 'spkgtk.cfg'
+        speech.write_text(patch_speech(extract(iso, '/isolinux/spkgtk.cfg', temp / 'spkgtk-original.cfg').read_text()), newline='\n')
 
         # Keep /md5sum.txt valid so the installer's media check still passes.
         sums = {}
@@ -285,20 +314,21 @@ def main():
             if '  ' in line:
                 digest, name = line.split('  ', 1)
                 sums[name] = digest
-        changed = {'./boot/grub/grub.cfg': grub, './isolinux/txt.cfg': txt}
+        changed = {'./boot/grub/grub.cfg': grub, './isolinux/txt.cfg': txt, './isolinux/spkgtk.cfg': speech}
         changed.update({'./hotspot/' + p.relative_to(stage).as_posix(): p for p in stage.rglob('*') if p.is_file()})
         for name, path in changed.items():
             sums[name] = hashlib.md5(path.read_bytes()).hexdigest()
         md5 = temp / 'md5sum.txt'
-        md5.write_text(''.join(f'{sums[name]}  {name}\n' for name in sorted(sums)))
+        md5.write_text(''.join(f'{sums[name]}  {name}\n' for name in sorted(sums)), newline='\n')
 
         args.output.unlink(missing_ok=True)
         log('Writing', args.output)
-        xorriso('-indev', str(iso), '-outdev', str(args.output), '-boot_image', 'any', 'replay',
-                '-map', str(stage), '/hotspot',
-                '-map', str(grub), '/boot/grub/grub.cfg',
-                '-map', str(txt), '/isolinux/txt.cfg',
-                '-map', str(md5), '/md5sum.txt')
+        xorriso('-indev', iso, '-outdev', args.output, '-boot_image', 'any', 'replay',
+                '-map', stage, '/hotspot',
+                '-map', grub, '/boot/grub/grub.cfg',
+                '-map', txt, '/isolinux/txt.cfg',
+                '-map', speech, '/isolinux/spkgtk.cfg',
+                '-map', md5, '/md5sum.txt')
     log(f'Done: {args.output} ({args.output.stat().st_size / 2**20:.0f} MiB)')
     log('Write it to a USB stick (for example with Rufus in DD mode, or dd) and boot the Wyse from it.')
 

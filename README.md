@@ -45,7 +45,7 @@ Pick a frequency allowed for hotspots in your local band plan.
 
 ## Build the ISO
 
-Needs Python 3.9+ and xorriso, on Linux or in Docker:
+Needs Python 3.10+ and xorriso, on Linux or in Docker:
 
 ```
 sudo apt install python3 xorriso
