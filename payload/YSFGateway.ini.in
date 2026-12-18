@@ -1,0 +1,61 @@
+[General]
+Callsign={callsign}
+Suffix={ysf_suffix}
+Id={radio_id}
+RptAddress=127.0.0.1
+RptPort=3200
+LocalAddress=127.0.0.1
+LocalPort=4200
+WiresXCommandPassthrough=0
+Debug=0
+Daemon=0
+
+[Info]
+RXFrequency={rx}
+TXFrequency={tx}
+Power=1
+Latitude=0.0
+Longitude=0.0
+Height=0
+Name={callsign}
+Description=Wyse hotspot
+
+[Log]
+DisplayLevel=1
+MQTTLevel=0
+
+[APRS]
+Enable=0
+
+[MQTT]
+Address=127.0.0.1
+Port=1883
+Keepalive=60
+Auth=0
+Name=ysf-gateway
+
+[Network]
+Startup={ysf_startup}
+InactivityTimeout={ysf_revert}
+Revert={ysf_revert_enable}
+Debug=0
+
+[YSF Network]
+Enable=1
+Port=42000
+Hosts=/var/lib/p25-hotspot-hosts/YSFHosts.json
+ReloadTime=60
+ParrotPort=0
+YSF2DMRPort=0
+YSF2NXDNPort=0
+YSF2P25Port=0
+
+[FCS Network]
+Enable=0
+
+[GPSD]
+Enable=0
+
+[Remote Commands]
+# Link changes from the dashboard arrive on MQTT topic <Name>/command.
+Enable=1

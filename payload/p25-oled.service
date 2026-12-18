@@ -1,0 +1,19 @@
+[Unit]
+Description=Wyse P25 OLED display (MMDVM serial bridge)
+After=mosquitto.service mmdvmhost.service
+Wants=mosquitto.service mmdvmhost.service
+ConditionPathExists=/etc/p25-hotspot/enabled
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/p25-oled/p25-oled.py
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

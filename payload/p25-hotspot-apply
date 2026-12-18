@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""Apply a settings request from the web dashboard (runs as root).
+
+p25-hotspot-apply.path starts this when the dashboard drops request.json into
+/run/p25-hotspot-config. The dashboard's account can write that directory, so
+the request is untrusted: it is opened without following links, size-limited,
+and re-validated here before anything is written. The result goes to the
+root-owned /run/p25-hotspot-status directory.
+"""
+import datetime as dt
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, '/usr/local/lib/p25-hotspot')
+import hotspotconf  # noqa: E402
+
+REQUESTS = Path(os.environ.get('P25_HOTSPOT_REQUESTS', '/run/p25-hotspot-config'))
+STATUS = Path(os.environ.get('P25_HOTSPOT_STATUS', '/run/p25-hotspot-status'))
+MAX_REQUEST = 64 * 1024
+
+
+def read_request():
+    path = REQUESTS / 'request.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REQUEST:
+            raise ValueError('Request is not a small regular file.')
+        data = os.read(fd, MAX_REQUEST + 1)
+    finally:
+        os.close(fd)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    request = json.loads(data.decode('utf-8'))
+    if not isinstance(request, dict) or not isinstance(request.get('form'), dict):
+        raise ValueError('Request has no settings.')
+    return request
+
+
+def write_status(result):
+    STATUS.mkdir(mode=0o755, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=STATUS, prefix='.result-')
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        json.dump(result, handle)
+    os.chmod(name, 0o644)
+    os.replace(name, STATUS / 'result.json')
+
+
+def main():
+    request_id = ''
+    try:
+        request = read_request()
+        if request is None:
+            return 0
+        request_id = str(request.get('id', ''))[:64]
+        current = hotspotconf.load()
+        values, errors = hotspotconf.validate(request['form'], hotspotconf.modem_ports(), current.get('modem', ''))
+        if errors:
+            result = {'ok': False, 'message': 'Settings were rejected: ' + '; '.join(
+                f'{k}: {v}' for k, v in sorted(errors.items())), 'errors': errors}
+        else:
+            hotspotconf.apply(values)
+            state = 'RF enabled' if values['enabled'] else 'RF off'
+            result = {'ok': True, 'message': f'Settings applied ({state}).'}
+    except Exception as error:  # report every failure back to the page
+        result = {'ok': False, 'message': f'Applying settings failed: {error}'}
+    result.update(id=request_id, time=dt.datetime.now(dt.timezone.utc).isoformat())
+    write_status(result)
+    print(result['message'])
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

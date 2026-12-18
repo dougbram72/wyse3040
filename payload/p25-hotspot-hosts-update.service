@@ -1,0 +1,18 @@
+[Unit]
+Description=Refresh the YSF room and P25 reflector lists for the Wyse hotspot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/p25-hotspot-hosts-update
+User=p25gw
+Group=p25gw
+StateDirectory=p25-hotspot-hosts
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6

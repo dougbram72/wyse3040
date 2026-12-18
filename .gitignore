@@ -1,0 +1,6 @@
+# Debian packages are fetched separately; payload/debs.sha256 lists them.
+payload/debs/
+# Local notes about the home network.
+reference/
+__pycache__/
+*.pyc

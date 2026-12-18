@@ -1,0 +1,117 @@
+#!/usr/bin/python3
+"""Interactive setup for the Wyse P25/YSF hotspot.
+
+Writes the same files as the dashboard's settings page, through hotspotconf.
+Talkgroup, reflector and allowed unit IDs keep their saved values here; change
+them on the settings page (http://<hotspot-ip>:8080/config).
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, '/usr/local/lib/p25-hotspot')
+import hotspotconf  # noqa: E402
+
+
+def ask(label, pattern, default=""):
+    hint = f" [{default}]" if default else ""
+    while True:
+        value = input(f"{label}{hint}: ").strip() or default
+        if re.fullmatch(pattern, value, re.ASCII):
+            return value
+        print("Please enter a valid value.")
+
+
+def frequency(label, default=""):
+    while True:
+        mhz = ask(label, r"[0-9]{1,4}(\.[0-9]{1,6})?", default)
+        if hotspotconf._frequency(mhz):
+            return mhz
+        print("Enter a nonzero frequency in MHz.")
+
+
+def main():
+    if os.geteuid() != 0:
+        raise SystemExit("Run p25-hotspot-setup as root, using sudo or su -.")
+
+    ports = hotspotconf.modem_ports()
+    if not ports:
+        raise SystemExit("No USB serial modem found. Connect the MMDVM with a data USB cable and retry.")
+    current = hotspotconf.load()
+    form = hotspotconf.form_values(current)
+
+    print(f"{current['tg_name']} P25 hotspot | TG {current['tg']} | {current['reflector_host']}:{current['reflector_port']}")
+    print("USB serial ports:")
+    for number, port in enumerate(ports, 1):
+        print(f"  {number}. {port}")
+    prior_port = current.get("modem", "")
+    default_choice = str(ports.index(prior_port) + 1) if prior_port in ports else "1" if len(ports) == 1 else ""
+    while True:
+        choice = int(ask("Modem number", r"[1-9][0-9]*", default_choice))
+        if 1 <= choice <= len(ports):
+            break
+        print("Select a number from the list.")
+    form["modem"] = ports[choice - 1]
+    form["baud"] = ask("Modem baud rate (115200, 460800 or 500000)", r"115200|460800|500000", form["baud"])
+    form["callsign"] = ask("Your callsign", r"[A-Za-z0-9]{3,8}", form["callsign"]).upper()
+    form["radio_id"] = ask("P25 unit ID in decimal", r"[1-9][0-9]{0,6}", form["radio_id"])
+    duplex = ask("Hotspot mode (s for simplex, d for duplex)", r"[sSdD]",
+                 "d" if current["duplex"] else "s").lower() == "d"
+    form["duplex"] = "on" if duplex else ""
+    form["rx"] = frequency("Hotspot RX in MHz (your handheld transmits here)", form["rx"])
+    if duplex:
+        form["tx"] = frequency("Hotspot TX in MHz (your handheld receives here)", form["tx"])
+    yes_no = lambda label, on: ask(label + " (y/n)", r"[yYnN]", "y" if on else "n").lower() == "y"
+    while True:
+        p25 = yes_no("P25 mode", current["p25_enabled"])
+        ysf = yes_no("YSF (System Fusion) mode", current["ysf_enabled"])
+        if p25 or ysf:
+            break
+        print("Turn on P25, YSF or both.")
+    form["p25_enabled"] = "on" if p25 else ""
+    form["ysf_enabled"] = "on" if ysf else ""
+    form["nac"] = ask("P25 NAC in hexadecimal", r"[0-9A-Fa-f]{3}", form["nac"]).upper()
+    if ysf:
+        form["ysf_startup"] = ask("YSF startup room name (e.g. US-NEKRoom)", hotspotconf.YSF_ROOM,
+                                  form["ysf_startup"] or "US-NEKRoom")
+    advanced = ask("Adjust modem polarity, timing, offsets or levels (y/n)", r"[yYnN]", "n").lower() == "y"
+    if advanced:
+        for field, (key, pattern) in hotspotconf.MODEM_FIELDS.items():
+            form[field] = ask(key, pattern, form[field])
+    oled = ask("Enable OLED display (V2-compatible modem firmware required) (y/n)", r"[yYnN]",
+               "y" if current["oled"] else "n").lower() == "y"
+    form["oled"] = "on" if oled else ""
+
+    values, errors = hotspotconf.validate(form, ports, prior_port)
+    if errors:
+        for name, message in errors.items():
+            print(f"  {name}: {message}")
+        raise SystemExit("Settings not saved. Run setup again to correct them.")
+    print(f"{values['callsign']} / ID {values['radio_id']} | {values['modem']} at {values['baud']} baud")
+    print(f"Hotspot RX {values['rx'] / 1_000_000:.6f} MHz / TX {values['tx'] / 1_000_000:.6f} MHz | NAC {values['nac']}")
+    modes = [m for m, on in (("P25 TG " + values["tg"], p25), ("YSF " + values["ysf_startup"], ysf)) if on]
+    print("Modes: " + " + ".join(modes))
+    print("For an external radio, match these frequencies in its codeplug and check PTT polarity before enabling.")
+    action = ask("Type enable to save and start, save to keep RF off, or cancel",
+                 r"enable|save|cancel", "cancel")
+    if action == "cancel":
+        return
+
+    values["enabled"] = action == "enable"
+    hotspotconf.apply(values)
+    if values["enabled"]:
+        print("Hotspot enabled. Follow both logs:")
+        print("  journalctl -fu mmdvmhost" + (" -u p25gateway" if p25 else "") + (" -u ysfgateway" if ysf else ""))
+        if oled:
+            print("  journalctl -fu p25-oled")
+    else:
+        print("Configuration saved. Run p25-hotspot-setup again and choose enable when ready.")
+    if not os.path.exists("/etc/p25-hotspot/web-password"):
+        print("To change settings from a browser, run p25-hotspot-webpass to set a password for /config.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("\nSetup cancelled.")

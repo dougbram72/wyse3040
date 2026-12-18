@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Refresh the YSF room and P25 reflector lists for the hotspot gateways.
+
+YSF: Pi-Star's YSF_Hosts.txt (designator;name;description;host;port;count;),
+written as the JSON list this YSFGateway build reads. Rooms in the seed list
+are always kept, so the startup room survives a registry outage.
+
+P25: Pi-Star's P25Hosts.json, written as P25Gateway's plain host file
+(HostsFile2, "tg<TAB>host<TAB>port") plus P25Names.json for the dashboard's
+link manager. The hotspot's own startup talkgroup lives in HostsFile1, which
+P25Gateway searches first, so a LAN reflector address always wins.
+
+Runs unprivileged from p25-hotspot-hosts-update.service. A bad download
+leaves that list untouched.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+SOURCE = 'https://www.pistar.uk/downloads/YSF_Hosts.txt'
+P25_SOURCE = 'https://www.pistar.uk/downloads/P25Hosts.json'
+SEED = Path('/etc/p25-hotspot/YSFHosts.json')
+STATE = Path('/var/lib/p25-hotspot-hosts')
+MAX_BYTES = 4 * 1024 * 1024
+MIN_ROOMS = 100
+MIN_P25 = 50
+
+HOST = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|[0-9A-Fa-f:]{2,39}', re.ASCII)
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 #()./:_+-]{0,15}', re.ASCII)
+
+
+def entry(designator, full_name, description, host, port, count='000'):
+    """One reflector in YSFGateway's JSON shape, or None if any field looks wrong."""
+    full_name = full_name.strip()
+    host = host.strip()
+    if not (re.fullmatch(r'[0-9]{5}', designator.strip(), re.ASCII) and NAME.fullmatch(full_name)
+            and '-' in full_name and HOST.fullmatch(host)):
+        return None
+    try:
+        port = int(port)
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    # YSFGateway matches Startup= by upper-casing it and comparing with
+    # "country-name", so store names upper case.
+    country, _, name = full_name.upper().partition('-')
+    description = re.sub(r'[^ -~]', '', description).strip()[:32] or name
+    ipv6 = ':' in host
+    return {'designator': designator.strip(), 'country': country, 'name': name, 'use_xx_prefix': False,
+            'description': description, 'user_count': re.sub(r'[^0-9]', '', count)[:3].zfill(3),
+            'port': port, 'ipv4': None if ipv6 else host, 'ipv6': host if ipv6 else None}
+
+
+def parse_text(text):
+    rooms = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith('#'):
+            continue
+        parts = line.split(';')
+        if len(parts) >= 5:
+            room = entry(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5] if len(parts) > 5 else '000')
+            if room:
+                rooms.append(room)
+    return rooms
+
+
+def seed_rooms(path):
+    try:
+        rooms = json.loads(path.read_text(encoding='utf-8')).get('reflectors', [])
+        return [r for r in rooms if isinstance(r, dict) and r.get('designator')]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def p25_entries(data):
+    """(talkgroup, host, port, name) tuples from Pi-Star's P25Hosts.json."""
+    found = {}
+    for item in data.get('reflectors', []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        tg, port = item.get('designator'), item.get('port')
+        host = item.get('ipv4') or item.get('dns') or ''
+        if not (isinstance(tg, int) and 1 <= tg <= 65535 and isinstance(port, int) and 1 <= port <= 65535
+                and isinstance(host, str) and HOST.fullmatch(host) and ':' not in host):
+            continue
+        name = re.sub(r'[^ -~]', '', str(item.get('name') or '')).strip()[:40]
+        country = re.sub(r'[^A-Za-z]', '', str(item.get('country') or ''))[:2].upper()
+        found.setdefault(tg, (tg, host, port, name, country))
+    return sorted(found.values())
+
+
+def write_text(path, text):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.chmod(name, 0o644)
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def write(path, rooms):
+    write_text(path, json.dumps({'reflectors': rooms}, indent=1))
+
+
+def download(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'wyse-hotspot-hosts/1'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        raw = response.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise OSError('download too large')
+    return raw.decode('utf-8', 'replace')
+
+
+def update_ysf(args):
+    try:
+        text = download(args.source)
+    except OSError as error:
+        print(f'YSF download failed, keeping the current list: {error}', file=sys.stderr)
+        return False
+    rooms = parse_text(text)
+    if len(rooms) < MIN_ROOMS:
+        print(f'Only {len(rooms)} usable YSF rooms downloaded, keeping the current list', file=sys.stderr)
+        return False
+    known = {r['designator'] for r in rooms}
+    rooms.extend(r for r in seed_rooms(args.seed) if r['designator'] not in known)
+    rooms.sort(key=lambda r: (r['country'], r['name']))
+    write(args.state / 'YSFHosts.json', rooms)
+    print(f'Wrote {len(rooms)} YSF rooms')
+    return True
+
+
+def update_p25(args):
+    try:
+        entries = p25_entries(json.loads(download(args.p25_source)))
+    except (OSError, ValueError) as error:
+        print(f'P25 download failed, keeping the current list: {error}', file=sys.stderr)
+        return False
+    if len(entries) < MIN_P25:
+        print(f'Only {len(entries)} usable P25 reflectors downloaded, keeping the current list', file=sys.stderr)
+        return False
+    write_text(args.state / 'P25Hosts.txt', '# From ' + args.p25_source + '\n'
+               + ''.join(f'{tg}\t{host}\t{port}\n' for tg, host, port, _, _ in entries))
+    names = [{'designator': tg, 'name': name, 'country': country} for tg, _, _, name, country in entries]
+    write_text(args.state / 'P25Names.json', json.dumps({'reflectors': names}))
+    print(f'Wrote {len(entries)} P25 reflectors')
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--source', default=SOURCE)
+    parser.add_argument('--p25-source', default=P25_SOURCE)
+    parser.add_argument('--seed', type=Path, default=SEED)
+    parser.add_argument('--state', type=Path, default=STATE)
+    args = parser.parse_args()
+    ysf_ok = update_ysf(args)
+    p25_ok = update_p25(args)
+    return 0 if ysf_ok and p25_ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,75 @@
+[General]
+Callsign={callsign}
+Id={radio_id}
+Timeout=180
+Duplex={duplex}
+RFModeHang=10
+NetModeHang=3
+Daemon=0
+
+[Log]
+MQTTLevel=0
+DisplayLevel=1
+
+[MQTT]
+Host=127.0.0.1
+Port=1883
+Auth=0
+Name=host
+
+[CW Id]
+Enable=0
+
+[DMR Id Lookup]
+File={radio_ids_file}
+Time=24
+
+[Modem]
+Protocol=uart
+UARTPort={modem}
+UARTSpeed={baud}
+RXFrequency={rx}
+TXFrequency={tx}
+TXInvert={tx_invert}
+RXInvert={rx_invert}
+PTTInvert={ptt_invert}
+TXDelay={tx_delay}
+RXOffset={rx_offset}
+TXOffset={tx_offset}
+RXLevel={rx_level}
+P25TXLevel={tx_level}
+YSFTXLevel={ysf_tx_level}
+
+[System Fusion]
+Enable={ysf_enabled}
+LowDeviation=0
+SelfOnly=0
+TXHang=4
+RemoteGateway=0
+
+[P25]
+Enable={p25_enabled}
+NAC={nac}
+SelfOnly=0
+OverrideUIDCheck=0
+RemoteGateway=0
+TXHang=5
+
+[System Fusion Network]
+Enable={ysf_enabled}
+LocalAddress=127.0.0.1
+LocalPort=3200
+GatewayAddress=127.0.0.1
+GatewayPort=4200
+Debug=0
+
+[P25 Network]
+Enable={p25_enabled}
+LocalAddress=127.0.0.1
+LocalPort=32010
+GatewayAddress=127.0.0.1
+GatewayPort=42020
+Debug=0
+
+[Remote Control]
+Enable=0

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for P25 hotspot settings from the web dashboard
+
+[Path]
+PathExists=/run/p25-hotspot-config/request.json
+Unit=p25-hotspot-apply.service
+
+[Install]
+WantedBy=multi-user.target

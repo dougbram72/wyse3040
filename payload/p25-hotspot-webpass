@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+"""Set the password for the dashboard's settings page."""
+import base64
+import getpass
+import grp
+import hashlib
+import os
+import secrets
+import sys
+from pathlib import Path
+
+PASSWORD_FILE = Path('/etc/p25-hotspot/web-password')
+ITERATIONS = 200_000
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, ITERATIONS)
+    return 'pbkdf2_sha256${}${}${}'.format(ITERATIONS, base64.b64encode(salt).decode(), base64.b64encode(digest).decode())
+
+
+def main():
+    if os.geteuid() != 0:
+        raise SystemExit('Run p25-hotspot-webpass as root, using sudo or su -.')
+    if len(sys.argv) > 1 and sys.argv[1] == '--disable':
+        PASSWORD_FILE.unlink(missing_ok=True)
+        print('Settings page disabled. The status dashboard remains available.')
+        return
+    print('Password for the hotspot settings page at http://<hotspot-ip>:8080/config')
+    password = getpass.getpass('New password (8 or more characters): ')
+    if len(password) < 8:
+        raise SystemExit('Password too short; nothing changed.')
+    if getpass.getpass('Repeat password: ') != password:
+        raise SystemExit('Passwords did not match; nothing changed.')
+    pending = PASSWORD_FILE.with_name(PASSWORD_FILE.name + '.new')
+    pending.write_text(hash_password(password) + '\n', encoding='ascii')
+    os.chown(pending, 0, grp.getgrnam('p25web').gr_gid)
+    pending.chmod(0o640)
+    pending.replace(PASSWORD_FILE)
+    print('Password saved. Sign in at http://<hotspot-ip>:8080/config')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit('\nCancelled; nothing changed.')

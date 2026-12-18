@@ -1,0 +1,314 @@
+"""Local end-to-end test of the settings page, root helper and shared config module."""
+import base64, configparser, hashlib, http.cookiejar, importlib.machinery, importlib.util, json, os, re
+import shutil, socket, subprocess, sys, tempfile, time, types, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+PAYLOAD = Path(sys.argv[1])
+root = Path(tempfile.mkdtemp(prefix='p25test-'))
+conf, req, stat = root / 'etc', root / 'req', root / 'status'
+for d in (conf, req, stat):
+    d.mkdir()
+for name in ('Hotspot.ini.in', 'Gateway.ini.in', 'YSFGateway.ini.in', 'P25Hosts.json', 'YSFHosts.json'):
+    shutil.copy(PAYLOAD / name, conf / name)
+os.environ.update(P25_HOTSPOT_CONFIG=str(conf), P25_HOTSPOT_REQUESTS=str(req), P25_HOTSPOT_STATUS=str(stat),
+                  P25_HOTSPOT_WEBPASS=str(conf / 'web-password'))
+sys.path.insert(0, str(PAYLOAD))
+import hotspotconf as hc
+
+calls = []
+fake_run = lambda args, check: calls.append(args)
+PORT_ID = '/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0'
+failures = 0
+
+
+def check(cond, label):
+    global failures
+    print(('PASS ' if cond else 'FAIL ') + label)
+    failures += not cond
+
+
+# 1. Upgrade path: existing hand-edited MMDVM-Host.ini from .119, no settings.json yet.
+(conf / 'MMDVM-Host.ini').write_text('[General]\nCallsign=N0CALL\nId=1234567\nDuplex=0\n[Modem]\nUARTPort=%s\nUARTSpeed=115200\n'
+                                     'RXFrequency=444455000\nTXFrequency=444455000\nTXInvert=1\nRXLevel=50\n[P25]\nNAC=293\n' % PORT_ID)
+(conf / 'local-radio-ids.csv').write_text('1234567,N0CALL,Alex\n')
+cur = hc.load()
+check(cur['rx'] == 444455000 and cur['modem'] == PORT_ID and cur['tg'] == '40046', 'load() reads existing ini + defaults')
+check(cur['radio_ids'] == [['1234567', 'N0CALL', 'Alex']], 'load() keeps existing unit ID list with name')
+form = hc.form_values(cur)
+check(form['rx'] == '444.455' and form['radio_ids'] == '1234567,N0CALL,Alex', 'form_values() round trip')
+
+# 2. Validation
+vals, errs = hc.validate(form, [PORT_ID], cur['modem'])
+check(not errs, f'current settings validate cleanly {errs}')
+bad = dict(form, callsign='KF0 KBP', rx='444.4555555', nac='29G', tg='70000', reflector_host='evil\nhost',
+           tx_level='101', radio_ids='1234567,N0CALL\nnot-an-id\n', modem='/etc/shadow', baud='9600', duplex='on', tx='444.455')
+_, errs = hc.validate(bad, [PORT_ID], cur['modem'])
+check(set(errs) >= {'callsign', 'rx', 'nac', 'tg', 'reflector_host', 'tx_level', 'radio_ids', 'modem', 'baud'}, f'bad input rejected: {sorted(errs)}')
+dup = dict(form, duplex='on', rx='444.455', tx='444.455')
+check('tx' in hc.validate(dup, [PORT_ID])[1], 'duplex with equal RX/TX rejected')
+newline = dict(form, tg_name='NEK\n[General]')
+check('tg_name' in hc.validate(newline, [PORT_ID])[1], 'newline injection in name rejected')
+
+# 3. apply() writes consistent files
+new = dict(form, duplex='on', rx='438.800', tx='433.800', tg='40047', tg_name='NEK Test', reflector_host='198.51.100.20',
+           radio_ids='1234567,N0CALL,Alex\n3100001,KF0XYZ,Pat', enabled='on', oled='on')
+vals, errs = hc.validate(new, [PORT_ID], cur['modem'])
+check(not errs, 'new settings valid')
+calls.clear()
+hc.apply(vals, run=fake_run)
+ini = configparser.ConfigParser(interpolation=None); ini.read(conf / 'MMDVM-Host.ini')
+gw = configparser.ConfigParser(interpolation=None); gw.read(conf / 'P25Gateway.ini')
+check(ini['Modem']['RXFrequency'] == '438800000' and ini['Modem']['TXFrequency'] == '433800000' and ini['General']['Duplex'] == '1', 'MMDVM-Host.ini frequencies/duplex')
+check(ini['DMR Id Lookup']['File'] == str(conf / 'local-radio-ids.csv'), 'ID lookup section present')
+check(gw['Network']['Static'] == '40047', 'gateway static TG')
+check(json.loads((conf / 'P25Hosts.json').read_text())['reflectors'] == [{'designator': 40047, 'name': 'NEK Test', 'port': 41000,
+      'ipv4': '198.51.100.20', 'ipv6': None}], 'P25Hosts.json holds the startup TG')
+check(gw['Network']['HostsFile2'] == '/var/lib/p25-hotspot-hosts/P25Hosts.txt' and gw['Remote Commands']['Enable'] == '1',
+      'P25Gateway reads downloaded list and takes remote commands')
+check((conf / 'local-radio-ids.csv').read_text() == '1234567,N0CALL,Alex\n3100001,KF0XYZ,Pat\n', 'radio id csv')
+check((conf / 'enabled').exists() and (conf / 'oled-enabled').exists(), 'enabled + oled flags')
+check([c[1] for c in calls] == ['disable', 'enable', 'enable'], f'systemctl sequence {calls}')
+check(calls[1][3:] == ('p25gateway.service', 'mmdvmhost.service') and 'ysfgateway.service' in calls[0], 'P25 only: no YSF gateway started')
+check(ini['System Fusion']['Enable'] == '0' and ini['P25']['Enable'] == '1' and ini['P25 Network']['Enable'] == '1', 'P25-only mode sections')
+check(hc.load()['tg'] == '40047', 'settings.json read back')
+own = dict(new, radio_ids='3100001,KF0XYZ')
+check(hc.validate(own, [PORT_ID])[0]['radio_ids'][0][0] == '1234567', 'own unit ID auto-added')
+
+# 3b. YSF mode
+ysf = dict(new, ysf_enabled='on', ysf_startup='US-NEKRoom', ysf_revert='30')
+vals, errs = hc.validate(ysf, [PORT_ID], cur['modem'])
+check(not errs, f'P25+YSF settings valid {errs}')
+calls.clear()
+hc.apply(vals, run=fake_run)
+ini = configparser.ConfigParser(interpolation=None); ini.read(conf / 'MMDVM-Host.ini')
+yg = configparser.ConfigParser(interpolation=None); yg.read(conf / 'YSFGateway.ini')
+check(ini['System Fusion']['Enable'] == '1' and ini['System Fusion Network']['Enable'] == '1'
+      and ini['P25']['Enable'] == '1' and ini['Modem']['YSFTXLevel'] == '50', 'multimode MMDVM-Host.ini')
+check(yg['Network']['Startup'] == 'US-NEKRoom' and yg['Network']['InactivityTimeout'] == '30' and yg['Network']['Revert'] == '1'
+      and yg['General']['Suffix'] == 'RPT' and yg['General']['Callsign'] == 'N0CALL' and yg['Info']['RXFrequency'] == '438800000',
+      'YSFGateway.ini rendered')
+check( yg['General']['RptPort'] == ini['System Fusion Network']['LocalPort']
+      and yg['General']['LocalPort'] == ini['System Fusion Network']['GatewayPort'], 'YSF ports line up with MMDVM-Host')
+check(calls[1][3:] == ('p25gateway.service', 'ysfgateway.service', 'mmdvmhost.service'), f'P25+YSF services {calls}')
+check(yg['Remote Commands']['Enable'] == '1' and yg['YSF Network']['Hosts'] == '/var/lib/p25-hotspot-hosts/YSFHosts.json', 'YSFGateway takes remote commands')
+only = dict(ysf, p25_enabled='', duplex='', ysf_revert='0')
+vals, errs = hc.validate(only, [PORT_ID], cur['modem'])
+calls.clear(); hc.apply(vals, run=fake_run)
+ini = configparser.ConfigParser(interpolation=None); ini.read(conf / 'MMDVM-Host.ini')
+yg = configparser.ConfigParser(interpolation=None); yg.read(conf / 'YSFGateway.ini')
+check(ini['P25']['Enable'] == '0' and ini['P25 Network']['Enable'] == '0' and ini['System Fusion']['Enable'] == '1'
+      and calls[1][3:] == ('ysfgateway.service', 'mmdvmhost.service'), 'YSF-only mode')
+check(yg['General']['Suffix'] == 'ND' and yg['Network']['Revert'] == '0', 'simplex suffix and no revert')
+check(hc.load()['ysf_enabled'] and not hc.load()['p25_enabled'], 'mode flags saved')
+check('p25_enabled' in hc.validate(dict(ysf, p25_enabled='', ysf_enabled=''), [PORT_ID])[1], 'no mode at all rejected')
+check('ysf_startup' in hc.validate(dict(ysf, ysf_startup='US;evil\nX'), [PORT_ID])[1], 'bad YSF room rejected')
+check('ysf_startup' in hc.validate(dict(ysf, ysf_startup=''), [PORT_ID])[1], 'YSF on needs a startup room')
+check('ysf_revert' in hc.validate(dict(ysf, ysf_revert='5000'), [PORT_ID])[1], 'revert minutes bounded')
+vals, errs = hc.validate(new, [PORT_ID], cur['modem'])
+hc.apply(vals, run=fake_run)
+
+# 4. Root helper processing a request
+os.O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0); os.O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+loader = importlib.machinery.SourceFileLoader('applyhelper', str(PAYLOAD / 'p25-hotspot-apply'))
+helper = importlib.util.module_from_spec(importlib.util.spec_from_loader('applyhelper', loader)); loader.exec_module(helper)
+helper.hotspotconf.modem_ports = lambda: [PORT_ID]
+orig_apply = hc.apply
+hc.apply = lambda v: orig_apply(v, run=fake_run)
+(req / 'request.json').write_text(json.dumps({'id': 'abc', 'form': dict(new, tg='40046', enabled='')}))
+check(helper.main() == 0, 'helper applies valid request')
+res = json.loads((stat / 'result.json').read_text())
+check(res['ok'] and res['id'] == 'abc' and not (req / 'request.json').exists() and not (conf / 'enabled').exists(), f'helper result {res}')
+(req / 'request.json').write_text(json.dumps({'id': 'def', 'form': dict(new, nac='XYZ')}))
+helper.main()
+res = json.loads((stat / 'result.json').read_text())
+check(not res['ok'] and 'nac' in res['errors'], 'helper re-validates and rejects')
+(req / 'request.json').write_text('x' * 70000)
+helper.main()
+check('failed' in json.loads((stat / 'result.json').read_text())['message'], 'oversized request rejected')
+
+# 5. Dashboard HTTP
+stub = root / 'stub' / 'paho' / 'mqtt'; stub.mkdir(parents=True)
+(root / 'stub' / 'paho' / '__init__.py').write_text('')
+(stub / '__init__.py').write_text('')
+(stub / 'client.py').write_text('''import os, types
+MQTT_ERR_SUCCESS = 0
+class CallbackAPIVersion:
+    VERSION2 = 2
+class Client:
+    def __init__(s, *a, **k): pass
+    def connect_async(s, *a):
+        if os.environ.get('STUB_PUBLISH_LOG'): s.on_connect(s, None, None, 0, None)
+    def subscribe(s, *a): pass
+    def publish(s, topic, payload, **k):
+        with open(os.environ['STUB_PUBLISH_LOG'], 'a') as f: f.write(topic + ' ' + payload + chr(10))
+        return types.SimpleNamespace(rc=0)
+    def loop_start(s): pass
+    def loop_stop(s): pass
+    def disconnect(s): pass
+''')
+hosts = root / 'hosts'; hosts.mkdir()
+shutil.copy(PAYLOAD / 'YSFHosts.json', hosts / 'YSFHosts.json')
+(hosts / 'P25Names.json').write_text(json.dumps({'reflectors': [{'designator': 10100, 'name': 'World Wide', 'country': 'GB'},
+                                                                {'designator': 40046, 'name': 'NEK-Local', 'country': 'US'}]}))
+publog = root / 'published.txt'
+salt = os.urandom(16)
+(conf / 'web-password').write_text('pbkdf2_sha256$1000$%s$%s\n' % (base64.b64encode(salt).decode(),
+                                   base64.b64encode(hashlib.pbkdf2_hmac('sha256', b'correct horse', salt, 1000)).decode()))
+with socket.socket() as s:
+    s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+env = dict(os.environ, PYTHONPATH=str(root / 'stub'), PYTHONUTF8='1', STUB_PUBLISH_LOG=str(publog), P25_HOTSPOT_HOSTS=str(hosts))
+server = subprocess.Popen([sys.executable, str(PAYLOAD / 'p25-hotspot-dashboard.py'), '--port', str(port), '--bind', '127.0.0.1',
+                           '--state', str(root / 'history.json')], env=env, stderr=subprocess.PIPE)
+base = f'http://127.0.0.1:{port}'
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def fetch(path, data=None, headers=None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    r = urllib.request.Request(base + path, body, headers or {})
+    try:
+        with opener.open(r, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+try:
+    for _ in range(50):
+        try:
+            code, html = fetch('/'); break
+        except OSError:
+            time.sleep(0.2)
+    check(code == 200 and '40046' in html and 'href="/config"' in html, 'dashboard shows settings TG and link')
+    check('href="/config?next=/">Sign in</a>' in html and 'action="/link"' not in html, 'link manager needs sign-in')
+    code, html = fetch('/link', {'csrf': 'x', 'mode': 'p25', 'target': '10100', 'action': 'link'})
+    check(not publog.exists(), 'link post without session sends nothing')
+    code, html = fetch('/config')
+    check(code == 200 and 'type="password"' in html, 'config requires sign-in')
+    code, html = fetch('/login', {'password': 'wrong'})
+    check(code == 403 and 'Incorrect' in html, 'wrong password refused')
+    code, html = fetch('/config?next=/')
+    check('name="next" value="/"' in html, 'sign-in remembers dashboard')
+    code, html = fetch('/login', {'password': 'correct horse'})
+    check(code == 200 and 'name="callsign"' in html and 'value="N0CALL"' in html, 'sign-in shows settings form')
+    check('name="ysf_enabled"' in html and '<option value="US-NEKROOM">40045 · NorthEastKS</option>' in html
+          and 'name="p25_enabled" checked' in html, 'settings form has P25/YSF panels and room list')
+    csrf = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+    current = hc.form_values(hc.load())
+    good = dict(current, csrf=csrf, rx='444.455', duplex='', tg='40046', enabled='on')
+    code, html = fetch('/config', dict(good, csrf='nope'))
+    check(not (req / 'request.json').exists(), 'bad CSRF token does nothing')
+    code, html = fetch('/config', good, {'Origin': 'http://evil.example'})
+    check(code == 400 and not (req / 'request.json').exists(), 'cross-origin post refused')
+    code, html = fetch('/config', dict(good, nac='29'))
+    check(code == 400 and 'Enter three hexadecimal' in html and not (req / 'request.json').exists(), 'form errors shown, nothing queued')
+    # Modem unplugged on this Windows test box, but current saved port is still accepted.
+    code, html = fetch('/config', good)
+    rid = re.search(r'const id="([0-9a-f]+)"', html)
+    check(code == 200 and rid and (req / 'request.json').exists(), 'valid post queues request')
+    code, _ = fetch('/config/result?id=' + rid.group(1))
+    check(code == 202, 'result pending before helper runs')
+    helper.main()
+    code, body = fetch('/config/result?id=' + rid.group(1))
+    check(code == 200 and json.loads(body)['ok'], f'result reported to page {body}')
+    check((conf / 'enabled').exists() and hc.load()['tg'] == '40046', 'settings applied through web flow')
+    code, html = fetch('/config', dict(good, ysf_enabled='on', ysf_startup='US-NEKRoom', ysf_revert='0'))
+    rid = re.search(r'const id="([0-9a-f]+)"', html)
+    helper.main()
+    code, body = fetch('/config/result?id=' + rid.group(1))
+    check(json.loads(body)['ok'] and hc.load()['ysf_enabled'], 'YSF turned on through web flow')
+    code, html = fetch('/')
+    check('P25 + YSF hotspot' in html and 'YSF Gateway' in html and 'YSF startup room' in html, 'dashboard shows both modes')
+    code, html = fetch('/')
+    check('action="/link"' in html and '<option value="10100">World Wide (GB)</option>' in html
+          and '<option value="40046">NEK Test</option>' in html and '<option value="40045">US-NEKROOM · NorthEastKS</option>' in html,
+          'signed-in dashboard shows link manager with both lists (local TG name wins)')
+    check('id="live-top"' in html and 'id="live-bottom"' in html and html.index('id="links"') > html.index('id="live-top"'),
+          'link manager sits outside the refreshed regions')
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': '10100', 'action': 'link'})
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': 'world wide', 'action': 'link'})
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'ysf', 'target': '40045', 'action': 'link'})
+    check('link request sent for 40045 · US-NEKROOM' in html, 'YSF link notice names the room')
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'ysf', 'target': 'us-nekroom', 'action': 'link'})
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'ysf', 'action': 'unlink'})
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'action': 'unlink'})
+    check(code == 200 and 'P25 back to TG 40046 only.' in html and 'b.remove()' in html, 'link result shown after redirect, then cleared')
+    sent = publog.read_text().splitlines()
+    check(sent == ['p25-gateway/command TalkGroup 10100', 'p25-gateway/command TalkGroup 10100', 'ysf-gateway/command LinkYSF 40045',
+                   'ysf-gateway/command LinkYSF 40045', 'ysf-gateway/command UnLink', 'p25-gateway/command TalkGroup 40046'], f'commands sent {sent}')
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'ysf', 'target': 'LinkYSF 1;UnLink', 'action': 'link'})
+    code2, _ = fetch('/link', {'csrf': csrf, 'mode': 'dmr', 'target': '1', 'action': 'link'})
+    check('pick a room from the list' in html and len(publog.read_text().splitlines()) == 6, 'unknown target and mode refused')
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': '10100', 'action': 'link'}, {'Origin': 'http://evil.example'})
+    check(code == 400 and len(publog.read_text().splitlines()) == 6, 'cross-origin link refused')
+    code, html = fetch('/logout', {'csrf': csrf})
+    code, html = fetch('/config')
+    check('type="password"' in html, 'sign out ends session')
+    (conf / 'web-password').unlink()
+    code, html = fetch('/config')
+    check('p25-hotspot-webpass' in html, 'no password file: settings page off')
+finally:
+    server.terminate()
+    err = server.communicate(timeout=5)[1].decode(errors='replace')
+    if 'Traceback' in err:
+        print(err); failures += 1
+
+# 6. Dashboard and OLED event handling (in process, with the paho stub)
+sys.path.insert(0, str(root / 'stub'))
+loader = importlib.machinery.SourceFileLoader('dash', str(PAYLOAD / 'p25-hotspot-dashboard.py'))
+dash = importlib.util.module_from_spec(importlib.util.spec_from_loader('dash', loader)); loader.exec_module(dash)
+d = dash.Dashboard(root / 'h2.json')
+d.event('ysf-gateway/json', json.dumps({'link': {'action': 'linking', 'reflector': 'US-NEKROOM      ', 'protocol': 'ysf'}}).encode())
+check(d.ysf_room == 'US-NEKROOM', 'dashboard tracks YSF link')
+d.event('host/json', json.dumps({'YSF': {'action': 'start', 'source': 'rf', 'src_callsign': 'N0CALL', 'dg-id': 0, 'reflector': ''}}).encode())
+d.event('host/json', json.dumps({'P25': {'action': 'end', 'duration': 1.0}}).encode())
+check(d.active and d.active['mode'] == 'YSF', 'P25 end does not close a YSF call')
+d.event('host/json', json.dumps({'YSF': {'action': 'end', 'duration': 3.5, 'ber': 0.4}}).encode())
+row = d.calls[0]
+check(row['mode'] == 'YSF' and row['station'] == 'N0CALL' and row['tg'] == 'US-NEKROOM' and row['duration'] == 3.5, f'YSF call recorded {row}')
+d.event('host/json', json.dumps({'YSF': {'action': 'late_entry', 'source': 'rf', 'src_callsign': 'N0CALL', 'dg-id': 0, 'reflector': ''}}).encode())
+d.event('host/json', json.dumps({'YSF': {'action': 'end', 'duration': 1.1, 'ber': 0.2}}).encode())
+check(d.calls[0]['duration'] == 1.1 and d.calls[0]['mode'] == 'YSF', 'YSF late entry recorded')
+d.event('host/json', json.dumps({'P25': {'action': 'start', 'source': 'network', 'src_id': 3100001, 'dst_id': 40046, 'group': 'yes'}}).encode())
+d.event('host/json', json.dumps({'P25': {'action': 'end', 'duration': 2.0, 'loss': 0}}).encode())
+data = d.snapshot()
+page = dash.render(data)
+check('<td>YSF</td>' in page and 'US-NEKROOM' in page and 'TG 40046' in page, 'history renders both modes')
+d.event('ysf-gateway/json', json.dumps({'link': {'action': 'unlinked', 'reason': 'x'}}).encode())
+check(d.ysf_room is None, 'unlink clears room')
+d.event('p25-gateway/json', json.dumps({'link': {'action': 'linking', 'reason': 'remote', 'talkgroup': 10100}}).encode())
+check(d.p25_tg == 10100, 'dashboard tracks P25 link')
+d.event('p25-gateway/json', json.dumps({'link': {'action': 'unlinked', 'reason': 'timer'}}).encode())
+d.event('p25-gateway/json', json.dumps({'link': {'action': 'linking', 'reason': 'static', 'talkgroup': 40046}}).encode())
+check(d.p25_tg == 40046, 'P25 falls back to static TG')
+loader = importlib.machinery.SourceFileLoader('hostsupd', str(PAYLOAD / 'p25-hotspot-hosts-update'))
+upd = importlib.util.module_from_spec(importlib.util.spec_from_loader('hostsupd', loader)); loader.exec_module(upd)
+entries = upd.p25_entries({'reflectors': [
+    {'designator': 10100, 'name': 'World Wide', 'ipv4': '85.119.83.102', 'dns': 'x.example', 'port': 41000, 'country': 'GB'},
+    {'designator': 14, 'name': None, 'ipv4': None, 'dns': 'p25.xreflector.es', 'port': 41004, 'country': 'ES'},
+    {'designator': 70000, 'ipv4': '1.2.3.4', 'port': 41000}, {'designator': 5, 'ipv4': 'bad host;rm', 'port': 41000},
+    {'designator': 6, 'ipv4': '1.2.3.4', 'port': 'x'}, 'junk']})
+check(entries == [(14, 'p25.xreflector.es', 41004, '', 'ES'), (10100, '85.119.83.102', 41000, 'World Wide', 'GB')], f'P25 list parsing {entries}')
+try:
+    import PIL  # noqa: F401
+    loader = importlib.machinery.SourceFileLoader('oled', str(PAYLOAD / 'p25-oled.py'))
+    oled = importlib.util.module_from_spec(importlib.util.spec_from_loader('oled', loader)); loader.exec_module(oled)
+    st = oled.State()
+    st.event(json.dumps({'link': {'action': 'linking', 'reflector': 'US-NEKROOM      '}}).encode(), 'ysf-gateway/json')
+    st.event(json.dumps({'YSF': {'action': 'start', 'source': 'network', 'src_callsign': 'KF0XYZ', 'dg-id': 0, 'reflector': 'US-NEKROOM'}}).encode(), 'host/json')
+    st.event(json.dumps({'link': {'action': 'linking', 'talkgroup': 10100}}).encode(), 'p25-gateway/json')
+    call, links = st.snapshot()
+    room = links[0]
+    check(call == ('YSF', 'TX', 'KF0XYZ', 'US-NEKROOM', 'DG-ID 0') and links == ('US-NEKROOM', '10100'), f'OLED YSF state {call} {links}')
+    font = oled.ImageFont.truetype(sys.argv[2], 11), oled.ImageFont.truetype(sys.argv[2], 13)
+    args = types.SimpleNamespace(p25=True, ysf=True, callsign='N0CALL', frequency='444.455', talkgroup='40046', room='NEK-Local', ip='192.0.2.50')
+    out = Path(sys.argv[3])
+    oled.render(args, None, font, links).resize((512, 256)).save(out / 'oled-idle.png')
+    oled.render(args, call, font, links).resize((512, 256)).save(out / 'oled-ysf.png')
+    check(True, 'OLED screens rendered')
+except ImportError:
+    print('SKIP OLED render (no Pillow)')
+shutil.rmtree(root, ignore_errors=True)
+print('FAILURES:', failures)
+sys.exit(1 if failures else 0)

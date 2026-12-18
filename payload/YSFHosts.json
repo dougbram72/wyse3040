@@ -1,0 +1,8 @@
+{"reflectors": [
+ {"designator": "40045", "country": "US", "name": "NEKROOM", "use_xx_prefix": false,
+  "description": "NorthEastKS", "user_count": "000", "port": 42000,
+  "ipv4": "203.0.113.30", "ipv6": null},
+ {"designator": "40046", "country": "US", "name": "NEK-LOCAL", "use_xx_prefix": false,
+  "description": "NEK-Local", "user_count": "000", "port": 42000,
+  "ipv4": "198.51.100.20", "ipv6": null}
+]}

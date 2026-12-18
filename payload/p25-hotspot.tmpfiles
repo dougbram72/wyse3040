@@ -1,0 +1,2 @@
+d /run/p25-hotspot-config 0770 root p25web -
+d /run/p25-hotspot-status 0755 root root -

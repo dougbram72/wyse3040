@@ -1,0 +1,11 @@
+{
+ "reflectors": [
+  {
+   "designator": 40046,
+   "name": "NEK-Local",
+   "port": 41000,
+   "ipv4": "192.0.2.10",
+   "ipv6": null
+  }
+ ]
+}

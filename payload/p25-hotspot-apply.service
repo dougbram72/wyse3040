@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply P25 hotspot settings from the web dashboard
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/p25-hotspot-apply
