@@ -47,7 +47,7 @@ Pick a frequency allowed for hotspots in your local band plan.
 
 ## Weather alerts (optional, US only)
 
-[SkywarnDV](https://github.com/dougbram72/SkywardDV) is a port of
+[SkywarnDV](https://github.com/dougbram72/SkywarnDV) is a port of
 [SkywarnPlus](https://github.com/Mason10198/SkywarnPlus). It speaks National
 Weather Service alerts for your counties on the hotspot's own RF, in P25 and YSF,
 and is never sent to reflectors. It is not part of the image. To add it, set up
@@ -55,8 +55,8 @@ the hotspot first, then as root:
 
 ```
 cd /root
-wget -qO- https://github.com/dougbram72/SkywardDV/archive/refs/heads/main.tar.gz | tar xz
-sh SkywardDV-main/install.sh
+wget -qO- https://github.com/dougbram72/SkywarnDV/archive/refs/heads/main.tar.gz | tar xz
+sh SkywarnDV-main/install.sh
 ```
 
 The installer builds an IMBE encoder and downloads the Piper text-to-speech voice
@@ -64,7 +64,7 @@ The installer builds an IMBE encoder and downloads the Piper text-to-speech voic
 the dashboard shows the active alerts, and the settings page has a **Weather
 alerts** section (counties, alert types, voice, Pushover, and a test button).
 Nothing is announced until you enter your counties there. The hotspot's own
-settings are unchanged. `sh SkywardDV-main/uninstall.sh` removes it again.
+settings are unchanged. `sh SkywarnDV-main/uninstall.sh` removes it again.
 
 ## Build the ISO
 
