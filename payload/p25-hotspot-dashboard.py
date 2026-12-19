@@ -48,6 +48,17 @@ YSF_HOSTS = (HOSTS_DIR / 'YSFHosts.json', hotspotconf.CONFIG / 'YSFHosts.json')
 P25_NAMES = HOSTS_DIR / 'P25Names.json'
 HISTORY = 50
 SYSTEM_CGROUP = Path('/sys/fs/cgroup/system.slice')
+# SkywarnDV (NWS weather alerts on the air) is an optional add-on. When it is
+# installed, the dashboard shows its active alerts and the settings page its settings.
+SKYWARNDV_LIB = Path(os.environ.get('SKYWARNDV_LIB', '/usr/local/lib/skywarndv'))
+SKYWARNDV_RUN = Path(os.environ.get('SKYWARNDV_RUN', '/run/skywarndv'))
+try:
+    if not (SKYWARNDV_LIB / 'skywarndv' / 'settings.py').is_file():
+        raise ImportError
+    sys.path.append(str(SKYWARNDV_LIB))
+    from skywarndv import settings as skywarn  # noqa: E402
+except Exception:  # not installed, or a version without web settings
+    skywarn = None
 
 
 def local_ip(target=''):
@@ -91,6 +102,19 @@ def cpu_temperature():
         except ValueError:
             continue
     return round(max(values), 1) if values else None
+
+
+def weather_status():
+    """SkywarnDV's alert status and what its mux is doing, or None without SkywarnDV."""
+    try:
+        status = json.loads((SKYWARNDV_RUN / 'status.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    try:
+        status['mux'] = json.loads((SKYWARNDV_RUN / 'mux.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        status['mux'] = {}
+    return status if isinstance(status, dict) else None
 
 
 def service_statuses():
@@ -265,7 +289,8 @@ class Dashboard:
                      'cpu_percent': self.cpu_usage(), 'temperature_c': cpu_temperature(),
                      'load': read_text('/proc/loadavg').split()[:3],
                      'memory_used': used, 'memory_total': total,
-                     'disk_used': disk.used, 'disk_total': disk.total, 'uptime': uptime})
+                     'disk_used': disk.used, 'disk_total': disk.total, 'uptime': uptime,
+                     'weather': weather_status()})
         return data
 
 
@@ -289,6 +314,50 @@ def call_time(value):
         return dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone().strftime('%b %d · %H:%M:%S')
     except (ValueError, TypeError, AttributeError):
         return '—'
+
+
+def alert_time(value):
+    try:
+        return dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone().strftime('%a %H:%M')
+    except (ValueError, TypeError, AttributeError):
+        return '—'
+
+
+def weather_panel(weather):
+    """Active NWS alerts from SkywarnDV; empty when it is not installed."""
+    if not weather:
+        return ''
+    now = time.time()
+    counties = weather.get('counties') or {}
+    rows = []
+    for alert in weather.get('alerts') or []:
+        try:
+            level = max(0, min(4, int(alert.get('severity') or 0)))
+        except (TypeError, ValueError):
+            level = 0
+        quiet = alert.get('announced') is False
+        note = ' · not announced' if quiet else ''
+        rows.append(f'<div class="alert sev{level}{" quiet" if quiet else ""}"><div><strong>{esc(alert.get("event", "Alert"))}</strong>'
+                    f'<small>{esc(", ".join(alert.get("counties") or []))}{note}</small></div>'
+                    f'<span>until {esc(alert_time(alert.get("ends")))}</span></div>')
+    if not rows:
+        rows.append('<p class="hint">No active alerts' + (f' for {esc(", ".join(counties.values()))}.' if counties else
+                    '. No counties are set: add them in <a href="/config#weather">Settings</a>.') + '</p>')
+    mux = weather.get('mux') or {}
+    state = ''
+    if mux.get('state') == 'transmitting':
+        state = f'<p class="onair">On the air ({esc(str(mux.get("mode") or "").upper())}): {esc(mux.get("job") or "")}</p>'
+    elif mux.get('state') == 'waiting':
+        state = f'<p class="waiting">Waiting for a quiet channel: {esc(mux.get("job") or "")}</p>'
+    updated, api_ok = weather.get('updated') or 0, weather.get('api_ok') or 0
+    if now - updated > 300:
+        checked = 'SkywarnDV has not checked for alerts since ' + (time.strftime('%b %d %H:%M', time.localtime(updated)) if updated else 'it started')
+    elif now - api_ok > 300:
+        checked = 'The NWS could not be reached since ' + (time.strftime('%H:%M', time.localtime(api_ok)) if api_ok else 'SkywarnDV started')
+    else:
+        checked = 'Checked ' + time.strftime('%H:%M:%S', time.localtime(updated))
+    return (f'<section class="panel weather"><h2>Weather alerts</h2>{state}{"".join(rows)}'
+            f'<small class="foot">{esc(checked)} · NWS via SkywarnDV · <a href="/config#weather">Alert settings</a></small></section>')
 
 
 def status(value):
@@ -361,7 +430,8 @@ def render_parts(data):
         room = data.get('ysf_room')
         connection += (f'<div class="service"><span>YSF room</span><strong>{esc(room) if room else "Not linked"}</strong></div>'
                        f'<div class="service"><span>YSF startup room</span><strong>{esc(data.get("ysf_startup") or "—")}</strong></div>')
-    return render_top(data, active, activity, call_info, service_rows, connection), render_bottom(metrics, history)
+    top = render_top(data, active, activity, call_info, service_rows, connection) + weather_panel(data.get('weather'))
+    return top, render_bottom(metrics, history)
 
 
 def render_top(data, active, activity, call_info, service_rows, connection):
@@ -377,7 +447,7 @@ def render_bottom(metrics, history):
 <footer>Local hotspot dashboard · Updated {esc(dt.datetime.now().strftime('%H:%M:%S'))} · Refreshes every 3 seconds</footer>'''
 
 
-CSS = '''*{box-sizing:border-box}body{margin:0;background:#10171b;color:#e9f1f1;font:15px system-ui,sans-serif;line-height:1.5}main{max-width:1160px;margin:auto;padding:34px 24px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-.04em}.sub{font-weight:400;font-size:18px;color:#91a7ad}.right{text-align:right}.right small,.metric small,td small{display:block;color:#93a6ad;font-size:12px}.eyebrow{font-weight:650;color:#82cbbb;font-size:12px;text-transform:uppercase;letter-spacing:.1em}.hero,.panel,.metric{background:#172328;border:1px solid #2b3c42;border-radius:12px;padding:20px}.hero{border-left:4px solid #5fc8b1;margin-bottom:16px}.hero h2{font-size:30px;margin:5px 0}.hero .onair{color:#efc66d}.hero p{color:#c2d2d4}.freq{display:flex;flex-wrap:wrap;gap:12px 26px;margin-top:17px;color:#92a7ad;font-size:13px}.freq strong{color:#e9f1f1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel h2,.section{font-size:18px;margin-bottom:12px}.service{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #2b3c42}.service span:first-child{color:#aebfc2}.status{display:inline-flex;white-space:nowrap;border-radius:100px;padding:2px 10px;background:#28353b;font-size:12px;font-weight:700}.good{color:#99e8c1;background:#214637}.muted{color:#b4c1c7}.break{overflow-wrap:anywhere;text-align:right}.section{margin:22px 0 10px}.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}.metric{padding:15px;min-width:0}.metric span{font-size:12px;color:#a8babf}.metric strong{font-size:22px;display:block;line-height:1.2;margin:8px 0}.meter{height:5px;border-radius:5px;background:#2c3b41;margin:8px 0}.meter i{display:block;background:#64c8ae;border-radius:5px;height:5px}.history{margin-top:22px;padding-bottom:0}.table{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:10px 12px;border-top:1px solid #2b3c42}th{color:#a6b8bf;font-size:12px}td{font-size:14px}.empty,footer{color:#93a6ad}footer{font-size:12px;margin:16px 0}@media(max-width:800px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}main{padding:22px 12px}.sub{display:block}.metric strong{font-size:19px}}'''
+CSS = '''*{box-sizing:border-box}body{margin:0;background:#10171b;color:#e9f1f1;font:15px system-ui,sans-serif;line-height:1.5}main{max-width:1160px;margin:auto;padding:34px 24px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-.04em}.sub{font-weight:400;font-size:18px;color:#91a7ad}.right{text-align:right}.right small,.metric small,td small{display:block;color:#93a6ad;font-size:12px}.eyebrow{font-weight:650;color:#82cbbb;font-size:12px;text-transform:uppercase;letter-spacing:.1em}.hero,.panel,.metric{background:#172328;border:1px solid #2b3c42;border-radius:12px;padding:20px}.hero{border-left:4px solid #5fc8b1;margin-bottom:16px}.hero h2{font-size:30px;margin:5px 0}.hero .onair{color:#efc66d}.hero p{color:#c2d2d4}.freq{display:flex;flex-wrap:wrap;gap:12px 26px;margin-top:17px;color:#92a7ad;font-size:13px}.freq strong{color:#e9f1f1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel h2,.section{font-size:18px;margin-bottom:12px}.service{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #2b3c42}.service span:first-child{color:#aebfc2}.status{display:inline-flex;white-space:nowrap;border-radius:100px;padding:2px 10px;background:#28353b;font-size:12px;font-weight:700}.good{color:#99e8c1;background:#214637}.muted{color:#b4c1c7}.break{overflow-wrap:anywhere;text-align:right}.section{margin:22px 0 10px}.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}.metric{padding:15px;min-width:0}.metric span{font-size:12px;color:#a8babf}.metric strong{font-size:22px;display:block;line-height:1.2;margin:8px 0}.meter{height:5px;border-radius:5px;background:#2c3b41;margin:8px 0}.meter i{display:block;background:#64c8ae;border-radius:5px;height:5px}.history{margin-top:22px;padding-bottom:0}.table{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:10px 12px;border-top:1px solid #2b3c42}th{color:#a6b8bf;font-size:12px}td{font-size:14px}.empty,footer{color:#93a6ad}footer{font-size:12px;margin:16px 0}.weather{margin-top:16px}.weather .alert{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 14px;margin:8px 0;background:#1d2b31;border-left:4px solid #6f8389;border-radius:8px}.weather .alert small{display:block;color:#aebfc2;font-size:13px}.weather .alert span{color:#c2d2d4;white-space:nowrap;font-size:13px}.alert.sev4{border-color:#ef6f5e}.alert.sev4 strong{color:#ffb4a8}.alert.sev3{border-color:#efa04f}.alert.sev2{border-color:#efc66d}.alert.quiet{opacity:.6}.weather .onair{color:#efc66d;font-weight:700;margin-bottom:6px}.weather .waiting{color:#c2d2d4;margin-bottom:6px}.weather .foot{display:block;color:#93a6ad;font-size:12px;margin-top:10px}@media(max-width:800px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}main{padding:22px 12px}.sub{display:block}.metric strong{font-size:19px}}'''
 
 
 def page(data, links=''):
@@ -565,13 +635,17 @@ def link_manager(data, session, settings, message=''):
     return f'<section class="panel links" id="links"><h2>Link manager</h2>{note}{rows}</section>'
 
 
-def submit_request(form):
-    """Hand validated-looking settings to the root helper. Returns the request id."""
+def submit_request(form, kind='hotspot', action=''):
+    """Hand validated-looking settings to the root helper. Returns the request id.
+
+    kind 'hotspot' is this page's own settings; 'skywarndv' goes to SkywarnDV."""
     request_id = secrets.token_hex(8)
+    fields = FORM_FIELDS if kind == 'hotspot' else tuple(skywarn.FIELDS) if skywarn else ()
     fd, name = tempfile.mkstemp(dir=REQUESTS, prefix='.request-')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump({'id': request_id, 'form': {k: form.get(k, '') for k in FORM_FIELDS}}, handle)
+            json.dump({'id': request_id, 'kind': kind, 'action': action,
+                       'form': {k: form.get(k, '') for k in fields}}, handle)
         os.replace(name, REQUESTS / 'request.json')
     except BaseException:
         Path(name).unlink(missing_ok=True)
@@ -613,7 +687,7 @@ def login_page(message='', next_url='/config'):
     return shell('Hotspot settings', body)
 
 
-def settings_page(form, csrf, errors=None, ports=(), message=''):
+def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
     errors = errors or {}
 
     def err(name):
@@ -691,15 +765,67 @@ def settings_page(form, csrf, errors=None, ports=(), message=''):
             '<code>ID,CALLSIGN,Name</code>. Your own unit ID is added automatically.</p>'
             f'<textarea name="radio_ids" rows="5" spellcheck="false">{esc(form.get("radio_ids", ""))}</textarea>{err("radio_ids")}</section>'
             '<div class="actions"><button>Apply settings</button><span class="hint">Applying stops RF for a few seconds and restarts '
-            'the hotspot services.</span></div></form>')
+            'the hotspot services.</span></div></form>' + weather_settings(csrf, *(weather or (None, None, None))))
     script = ('<script>const d=document.querySelector("[name=duplex]"),r=document.getElementById("txrow");'
               'd.addEventListener("change",()=>{r.hidden=!d.checked})</script>')
     return shell('Hotspot settings', body, script)
 
 
-def applying_page(request_id, csrf):
-    body = (config_header(True, csrf) + '<section class="panel narrow"><h2 id="state">Applying settings…</h2>'
-            '<p id="detail">The hotspot is stopping RF, writing its configuration and restarting services.</p>'
+def weather_settings(csrf, snap=None, form=None, errors=None):
+    """SkywarnDV's settings as a second form on the settings page; '' without SkywarnDV."""
+    if not skywarn:
+        return ''
+    head = '<section class="panel weatherform" id="weather"><h2>Weather alerts (SkywarnDV)</h2>'
+    if snap is None:
+        snap = skywarn.read_snapshot(SKYWARNDV_RUN)
+    if not snap:
+        return (head + '<p class="hint">SkywarnDV is installed but not running, so its settings cannot be shown. '
+                'As root, check: <code>systemctl status skywarndv</code></p></section>')
+    form = form if form is not None else snap['form']
+    errors = errors or {}
+    choices = snap.get('options') or {}
+    secrets_set = snap.get('secrets_set') or {}
+
+    def field(name):
+        kind, label, hint, _ = skywarn.FIELDS[name]
+        value = form.get(name, '')
+        bad = f'<small class="error">{esc(errors[name])}</small>' if name in errors else ''
+        if kind == 'secret' and secrets_set.get(name):
+            hint = 'Saved. Leave blank to keep it.'
+        hint = f'<small>{esc(hint)}</small>' if hint else ''
+        if kind == 'check':
+            mark = ' checked' if value in ('on', '1', 'true', 'yes') else ''
+            return f'<label class="check"><input type="checkbox" name="{name}"{mark}><span>{esc(label)}{hint}{bad}</span></label>'
+        if kind in ('counties', 'list'):
+            rows = 7 if kind == 'counties' else 3
+            control = f'<textarea name="{name}" rows="{rows}" spellcheck="false">{esc(value)}</textarea>'
+        elif kind == 'select':
+            control = f'<select name="{name}">' + ''.join(
+                f'<option value="{esc(v)}"{" selected" if v == value else ""}>{esc(text)}</option>'
+                for v, text in choices.get(name, [])) + '</select>'
+        elif kind == 'secret':
+            control = f'<input type="password" name="{name}" autocomplete="off" placeholder="{"••••••••" if secrets_set.get(name) else "Not set"}">'
+        else:
+            control = f'<input name="{name}" value="{esc(value)}" inputmode="decimal">'
+        return f'<label class="{"bad" if bad else ""}">{esc(label)}{control}{hint}{bad}</label>'
+
+    panels = ''.join(f'<section class="panel"><h2>{esc(title)}</h2>{"".join(field(n) for n in names)}</section>'
+                     for title, names in skywarn.SECTIONS)
+    banner = ('<p class="banner error">Nothing was changed. Correct the highlighted fields and save again.</p>'
+              if errors else '')
+    return (head + banner + '<p class="hint">National Weather Service alerts for your counties, announced on the air '
+            'by this hotspot. Saving restarts SkywarnDV only; changes under “On the air” also restart its mux, '
+            'a one-second gap in reflector audio.</p>'
+            f'<form method="post" action="/config/weather"><input type="hidden" name="csrf" value="{esc(csrf)}">'
+            f'<div class="grid">{panels}</div><div class="actions"><button name="action" value="save">Save weather alert settings</button>'
+            '<button name="action" value="test" class="secondary" formnovalidate>Send a test alert</button>'
+            '<span class="hint">The test is a made-up Tornado Warning, sent with the saved settings.</span></div></form></section>')
+
+
+def applying_page(request_id, csrf, heading='Applying settings…',
+                  detail='The hotspot is stopping RF, writing its configuration and restarting services.'):
+    body = (config_header(True, csrf) + f'<section class="panel narrow"><h2 id="state">{esc(heading)}</h2>'
+            f'<p id="detail">{esc(detail)}</p>'
             '<p><a href="/config">Back to settings</a> · <a href="/">Dashboard</a></p></section>')
     script = ('<script>const id=' + json.dumps(request_id) + ',t0=Date.now();'
               'async function poll(){try{const r=await fetch("/config/result?id="+id,{cache:"no-store"});'
@@ -711,7 +837,7 @@ def applying_page(request_id, csrf):
     return shell('Applying settings', body, script)
 
 
-FORM_CSS = '''a{color:#82cbbb}pre,code{background:#0d1316;border-radius:6px;padding:2px 6px}pre{padding:10px 12px}label{display:block;margin:0 0 14px;color:#aebfc2;font-size:13px}label small{display:block;color:#93a6ad;font-size:12px;margin-top:3px}input,select,textarea{display:block;width:100%;margin-top:5px;padding:9px 10px;background:#0f171b;color:#e9f1f1;border:1px solid #33464d;border-radius:8px;font:inherit}textarea{font:13px ui-monospace,monospace}input:focus,select:focus,textarea:focus{outline:2px solid #5fc8b1;border-color:transparent}.check{display:flex;gap:10px;align-items:flex-start}.check input{width:auto;margin:3px 0 0}.check span{color:#e9f1f1}.bad input,.bad select{border-color:#e48a7c}.error{color:#f0a597}.banner{background:#1d3a31;border:1px solid #2f6b58;border-radius:10px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a221f;border-color:#7b3d33;color:#f6c4ba}button{background:#5fc8b1;color:#0d1a17;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}button.link{background:none;color:#82cbbb;padding:0;font-weight:400;font-size:12px}.inline{display:inline}.narrow{max-width:460px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.hint{color:#93a6ad;font-size:13px;margin-bottom:10px}details{margin-top:6px}summary{cursor:pointer;color:#82cbbb;margin-bottom:12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.grid .panel h2{margin-bottom:16px}.grid{row-gap:16px}'''
+FORM_CSS = '''.weatherform{margin-top:16px}.weatherform>.grid{margin-top:8px}.weatherform .grid .panel{background:#142025}button.secondary{background:#28353b;color:#e9f1f1}a{color:#82cbbb}pre,code{background:#0d1316;border-radius:6px;padding:2px 6px}pre{padding:10px 12px}label{display:block;margin:0 0 14px;color:#aebfc2;font-size:13px}label small{display:block;color:#93a6ad;font-size:12px;margin-top:3px}input,select,textarea{display:block;width:100%;margin-top:5px;padding:9px 10px;background:#0f171b;color:#e9f1f1;border:1px solid #33464d;border-radius:8px;font:inherit}textarea{font:13px ui-monospace,monospace}input:focus,select:focus,textarea:focus{outline:2px solid #5fc8b1;border-color:transparent}.check{display:flex;gap:10px;align-items:flex-start}.check input{width:auto;margin:3px 0 0}.check span{color:#e9f1f1}.bad input,.bad select{border-color:#e48a7c}.error{color:#f0a597}.banner{background:#1d3a31;border:1px solid #2f6b58;border-radius:10px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a221f;border-color:#7b3d33;color:#f6c4ba}button{background:#5fc8b1;color:#0d1a17;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}button.link{background:none;color:#82cbbb;padding:0;font-weight:400;font-size:12px}.inline{display:inline}.narrow{max-width:460px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.hint{color:#93a6ad;font-size:13px;margin-bottom:10px}details{margin-top:6px}summary{cursor:pointer;color:#82cbbb;margin-bottom:12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.grid .panel h2{margin-bottom:16px}.grid{row-gap:16px}'''
 
 
 def main():
@@ -873,8 +999,41 @@ def main():
                                message=f'Could not hand the settings to p25-hotspot-apply ({error.strerror}). Nothing was changed.'), code=500)
                     return
                 self.reply(applying_page(request_id, session['csrf']))
+            elif path == '/config/weather' and skywarn:
+                self.weather(form, session)
             else:
                 self.send_error(404)
+
+        def weather(self, form, session):
+            """Save SkywarnDV settings, or send a test alert, through the root helper."""
+            action = 'test' if form.get('action') == 'test' else 'save'
+            snap = skywarn.read_snapshot(SKYWARNDV_RUN)
+            wform = {k: form.get(k, '') for k in skywarn.FIELDS}
+            if action == 'save':
+                if not snap:
+                    self.redirect('/config#weather')
+                    return
+                names = skywarn.nws.load_county_names(skywarn.config.DEFAULTS['paths']['counties'])
+                _, errors = skywarn.validate(wform, names, snap['form'].get('voice', ''))
+                if errors:
+                    for name, (kind, *_rest) in skywarn.FIELDS.items():
+                        if kind == 'secret':
+                            wform[name] = ''
+                    self.reply(settings_page(hotspotconf.form_values(hotspotconf.load()), session['csrf'],
+                                             ports=hotspotconf.modem_ports(), weather=(snap, wform, errors)), code=400)
+                    return
+            try:
+                request_id = submit_request(wform if action == 'save' else {}, 'skywarndv', action)
+            except OSError as error:
+                logging.error('Cannot queue weather settings: %s', error)
+                self.send_error(500)
+                return
+            if action == 'test':
+                self.reply(applying_page(request_id, session['csrf'], 'Sending a test alert…',
+                                         'SkywarnDV is building a made-up Tornado Warning; it goes out as soon as the channel is quiet.'))
+            else:
+                self.reply(applying_page(request_id, session['csrf'], 'Saving weather alert settings…',
+                                         'Writing SkywarnDV’s settings and restarting it. RF and reflector links keep running.'))
 
         def link(self, form):
             """Handle a link manager request; returns the message to show ('!' marks an error)."""

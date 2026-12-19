@@ -264,6 +264,80 @@ finally:
     if 'Traceback' in err:
         print(err); failures += 1
 
+# 5b. Optional SkywarnDV add-on: alerts panel, weather settings form, helper hand-off.
+# Needs a SkywarnDV source tree: SKYWARNDV_SRC, or a SkywarnDV folder next to this project.
+sky_src = Path(os.environ.get('SKYWARNDV_SRC', PAYLOAD.resolve().parent.parent / 'SkywarnDV'))
+if (sky_src / 'skywarndv' / 'settings.py').is_file():
+    sys.path.insert(0, str(sky_src))
+    from skywarndv import config as sky_config, settings as sky_settings
+    skyrun = root / 'skyrun'; skyrun.mkdir()
+    sky_cfg = sky_config.load(root / 'none.toml')
+    sky_cfg['alerts']['counties'] = ['VTC027']
+    (skyrun / 'settings.json').write_text(json.dumps(sky_settings.snapshot(sky_cfg)))
+    (skyrun / 'status.json').write_text(json.dumps({'updated': time.time(), 'api_ok': time.time(), 'counties': {'VTC027': 'Windsor'},
+        'alerts': [{'event': 'Tornado Warning', 'counties': ['Windsor'], 'severity': 4, 'headline': '', 'ends': '2026-12-19T03:00:00.000Z', 'announced': True},
+                   {'event': 'Hydrologic Outlook', 'counties': ['Windsor'], 'severity': 1, 'headline': '', 'ends': '2026-12-19T09:00:00.000Z', 'announced': False}]}))
+    (skyrun / 'mux.json').write_text(json.dumps({'state': 'transmitting', 'mode': 'p25', 'job': 'Alerts', 'time': time.time()}))
+    salt = os.urandom(16)
+    (conf / 'web-password').write_text('pbkdf2_sha256$1000$%s$%s\n' % (base64.b64encode(salt).decode(),
+                                       base64.b64encode(hashlib.pbkdf2_hmac('sha256', b'correct horse', salt, 1000)).decode()))
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, str(PAYLOAD / 'p25-hotspot-dashboard.py'), '--port', str(port), '--bind', '127.0.0.1',
+                               '--state', str(root / 'history3.json')], stderr=subprocess.PIPE,
+                              env=dict(env, SKYWARNDV_LIB=str(sky_src), SKYWARNDV_RUN=str(skyrun)))
+    base = f'http://127.0.0.1:{port}'
+    jar.clear()
+    try:
+        for _ in range(50):
+            try:
+                code, html = fetch('/'); break
+            except OSError:
+                time.sleep(0.2)
+        check('Weather alerts' in html and 'Tornado Warning' in html and 'alert sev4' in html
+              and 'not announced' in html and 'On the air (P25): Alerts' in html, 'dashboard shows SkywarnDV alerts')
+        code, html = fetch('/status')
+        check('Tornado Warning' in html, 'alerts are in the refreshed region')
+        fetch('/login', {'password': 'correct horse'})
+        code, html = fetch('/config')
+        check('id="weather"' in html and 'name="counties"' in html and 'VTC027' in html and 'name="pushover_api_token"' in html
+              and 'action="/config/weather"' in html, 'settings page has the SkywarnDV form')
+        csrf = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+        wform = dict(json.loads((skyrun / 'settings.json').read_text())['form'], csrf=csrf, action='save')
+        code, html = fetch('/config/weather', dict(wform, reminder_minutes='-1', counties='Atlantis, ZZ'))
+        check(code == 400 and 'Enter a whole number' in html and 'Not found: Atlantis' in html
+              and not (req / 'request.json').exists(), 'weather form errors shown, nothing queued')
+        code, html = fetch('/config/weather', dict(wform, counties='VTC027\nNYC031', reminder_minutes='30'))
+        rid = re.search(r'const id="([0-9a-f]+)"', html)
+        queued = json.loads((req / 'request.json').read_text())
+        check(code == 200 and rid and queued['kind'] == 'skywarndv' and queued['action'] == 'save'
+              and queued['form']['counties'] == 'VTC027\nNYC031' and 'callsign' not in queued['form'], f'weather settings queued {queued}')
+        ran = []
+
+        def fake_sky(args, input, **k):
+            ran.append((args, json.loads(input)))
+            return types.SimpleNamespace(returncode=0, stdout='INFO x\n{"ok": true, "message": "Weather alert settings saved"}\n', stderr='')
+        helper.SKYWARNDV = str(sky_src / 'install.sh')        # any existing file
+        hotspot_calls = len(calls)
+        real_run, helper.subprocess.run = helper.subprocess.run, fake_sky
+        try:
+            helper.main()
+        finally:
+            helper.subprocess.run = real_run
+        code, body = fetch('/config/result?id=' + rid.group(1))
+        check(json.loads(body)['ok'] and ran and ran[0][0][1:] == ['settings-apply'] and ran[0][1]['form']['reminder_minutes'] == '30'
+              and len(calls) == hotspot_calls, 'helper hands weather settings to skywarndv, RF untouched')
+        code, html = fetch('/config/weather', {'csrf': csrf, 'action': 'test'})
+        check('Sending a test alert' in html and json.loads((req / 'request.json').read_text())['action'] == 'test', 'test alert queued')
+        (req / 'request.json').unlink()
+    finally:
+        server.terminate()
+        err = server.communicate(timeout=5)[1].decode(errors='replace')
+        if 'Traceback' in err:
+            print(err); failures += 1
+else:
+    print('SKIP SkywarnDV add-on tests (no SkywarnDV source; set SKYWARNDV_SRC)')
+
 # 6. Dashboard and OLED event handling (in process, with the paho stub)
 sys.path.insert(0, str(root / 'stub'))
 loader = importlib.machinery.SourceFileLoader('dash', str(PAYLOAD / 'p25-hotspot-dashboard.py'))

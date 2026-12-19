@@ -6,11 +6,15 @@ p25-hotspot-apply.path starts this when the dashboard drops request.json into
 the request is untrusted: it is opened without following links, size-limited,
 and re-validated here before anything is written. The result goes to the
 root-owned /run/p25-hotspot-status directory.
+
+Requests of kind "skywarndv" carry settings for the optional SkywarnDV add-on;
+they are handed to `skywarndv settings-apply`, which validates them itself.
 """
 import datetime as dt
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -21,6 +25,7 @@ import hotspotconf  # noqa: E402
 REQUESTS = Path(os.environ.get('P25_HOTSPOT_REQUESTS', '/run/p25-hotspot-config'))
 STATUS = Path(os.environ.get('P25_HOTSPOT_STATUS', '/run/p25-hotspot-status'))
 MAX_REQUEST = 64 * 1024
+SKYWARNDV = os.environ.get('SKYWARNDV_BIN', '/usr/local/bin/skywarndv')
 
 
 def read_request():
@@ -55,6 +60,21 @@ def write_status(result):
     os.replace(name, STATUS / 'result.json')
 
 
+def apply_skywarndv(request):
+    """Pass a SkywarnDV request to SkywarnDV, which re-validates it; returns its result."""
+    if not os.path.isfile(SKYWARNDV):
+        return {'ok': False, 'message': 'SkywarnDV is not installed.'}
+    action = 'test' if request.get('action') == 'test' else 'save'
+    proc = subprocess.run([SKYWARNDV, 'settings-apply'], input=json.dumps({'action': action, 'form': request['form']}),
+                          capture_output=True, text=True, timeout=120, check=False)
+    try:
+        answer = json.loads(proc.stdout.strip().splitlines()[-1])
+        return {'ok': bool(answer['ok']), 'message': str(answer['message']),
+                **({'errors': answer['errors']} if isinstance(answer.get('errors'), dict) else {})}
+    except (IndexError, KeyError, TypeError, ValueError):
+        return {'ok': False, 'message': 'SkywarnDV gave no answer: ' + (proc.stderr.strip()[-300:] or f'exit {proc.returncode}')}
+
+
 def main():
     request_id = ''
     try:
@@ -62,6 +82,12 @@ def main():
         if request is None:
             return 0
         request_id = str(request.get('id', ''))[:64]
+        if request.get('kind') == 'skywarndv':
+            result = apply_skywarndv(request)
+            result.update(id=request_id, time=dt.datetime.now(dt.timezone.utc).isoformat())
+            write_status(result)
+            print(result['message'])
+            return 0 if result['ok'] else 1
         current = hotspotconf.load()
         values, errors = hotspotconf.validate(request['form'], hotspotconf.modem_ports(), current.get('modem', ''))
         if errors:

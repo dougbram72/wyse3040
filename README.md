@@ -11,6 +11,8 @@ Debian 13, MMDVM-Host, P25Gateway and YSFGateway.
 - Optional SSD1306 OLED status display (needs OLED-capable modem firmware).
 - Daily download of the Pi-Star P25 and YSF reflector lists.
 - Services run as unprivileged users; a small root helper applies settings.
+- Optional NWS weather alerts on the air with SkywarnDV, installed separately
+  (see *Weather alerts* below).
 
 ## Install
 
@@ -42,6 +44,27 @@ replace in setup: callsign `N0CALL`, ID `1234567`, 438.800 MHz simplex, NAC 293.
   (22022) are good first tests.
 
 Pick a frequency allowed for hotspots in your local band plan.
+
+## Weather alerts (optional, US only)
+
+[SkywarnDV](https://github.com/dougbram72/SkywardDV) is a port of
+[SkywarnPlus](https://github.com/Mason10198/SkywarnPlus). It speaks National
+Weather Service alerts for your counties on the hotspot's own RF, in P25 and YSF,
+and is never sent to reflectors. It is not part of the image. To add it, set up
+the hotspot first, then as root:
+
+```
+cd /root
+wget -qO- https://github.com/dougbram72/SkywardDV/archive/refs/heads/main.tar.gz | tar xz
+sh SkywardDV-main/install.sh
+```
+
+The installer builds an IMBE encoder and downloads the Piper text-to-speech voice
+(about 85 MB). It briefly restarts the RF services and the dashboard. Afterwards
+the dashboard shows the active alerts, and the settings page has a **Weather
+alerts** section (counties, alert types, voice, Pushover, and a test button).
+Nothing is announced until you enter your counties there. The hotspot's own
+settings are unchanged. `sh SkywardDV-main/uninstall.sh` removes it again.
 
 ## Build the ISO
 
