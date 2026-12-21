@@ -8,3 +8,7 @@ __pycache__/
 build/work/
 *.iso
 payload/debs.sha256
+# Coding-agent skills installed on this PC (npx skills add ...).
+.agents/
+.claude/skills/
+skills-lock.json
