@@ -323,8 +323,8 @@ def _write(path, contents, mode=0o644):
     pending.replace(path)
 
 
-def write_files(values):
-    """Write every generated file from already validated values."""
+def render_files(values):
+    """{file name in CONFIG: contents} for the generated files the RF services read."""
     template_values = {k: v for k, v in values.items() if k != 'radio_ids'}
     for flag in FLAGS:
         template_values[flag] = int(bool(values.get(flag)))
@@ -332,12 +332,19 @@ def write_files(values):
     # YSFGateway announces RPT for a duplex repeater and ND for a simplex hotspot.
     template_values['ysf_suffix'] = 'RPT' if values['duplex'] else 'ND'
     template_values['ysf_revert_enable'] = int(int(values['ysf_revert']) > 0)
-    for template, target in (('Hotspot.ini.in', 'MMDVM-Host.ini'), ('Gateway.ini.in', 'P25Gateway.ini'),
-                             ('YSFGateway.ini.in', 'YSFGateway.ini')):
-        _write(CONFIG / target, (CONFIG / template).read_text(encoding='ascii').format(**template_values))
+    files = {target: (CONFIG / template).read_text(encoding='ascii').format(**template_values)
+             for template, target in (('Hotspot.ini.in', 'MMDVM-Host.ini'), ('Gateway.ini.in', 'P25Gateway.ini'),
+                                      ('YSFGateway.ini.in', 'YSFGateway.ini'))}
     # P25Gateway searches HostsFile1 (this JSON, copied into its state directory
     # at start) before the downloaded list, so the configured reflector wins.
-    _write(CONFIG / 'P25Hosts.json', p25_hosts(values))
+    files['P25Hosts.json'] = p25_hosts(values)
+    return files
+
+
+def write_files(values):
+    """Write every generated file from already validated values."""
+    for name, contents in render_files(values).items():
+        _write(CONFIG / name, contents)
     _write(RADIO_IDS, ''.join(','.join(row) + '\n' for row in values['radio_ids']))
     saved = {k: v for k, v in values.items() if k not in ('oled', 'enabled')}
     _write(SETTINGS, json.dumps(saved, indent=2) + '\n')
@@ -368,3 +375,30 @@ def apply(values, run=None):
         run(('systemctl', 'enable', '--now', *wanted_services(values)), check=True)
         if values['oled']:
             run(('systemctl', 'enable', '--now', OLED_SERVICE), check=True)
+
+
+def refresh(run=None):
+    """After a software update: rebuild the generated files from the saved settings and the
+    new templates, restarting the RF services only if a file the services read changed.
+
+    Returns 'unchanged', 'written' (changed, RF off so nothing to restart), 'restarted', or
+    'needs-apply' (the saved settings do not fit the new templates; Apply on the settings page).
+    """
+    values = load()
+    try:
+        files = render_files(values)
+    except (KeyError, IndexError, ValueError):
+        return 'needs-apply'
+    changed = False
+    for name, contents in files.items():
+        try:
+            changed |= (CONFIG / name).read_text(encoding='ascii') != contents
+        except (OSError, UnicodeDecodeError):
+            changed = True
+    if not changed:
+        return 'unchanged'
+    if values['enabled']:
+        apply(values, run)
+        return 'restarted'
+    write_files(values)
+    return 'written'

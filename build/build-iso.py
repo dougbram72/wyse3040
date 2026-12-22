@@ -263,6 +263,19 @@ def debian_iso(work, given):
     return download(DEBIAN_CD + name, work / name, sha)
 
 
+def release_tag():
+    """vX.Y.Z when the source is exactly a tagged release, else ''; the installed hotspot
+    records it so Settings > Software updates knows what it runs."""
+    try:
+        tag = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'describe',
+                              '--tags', '--exact-match'], capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'status',
+                                '--porcelain', '--', 'payload'], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ''
+    return tag if re.fullmatch(r'v\d+\.\d+\.\d+', tag) and not dirty else ''
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--iso', help='use this Debian 13 amd64 netinst image instead of downloading one')
@@ -288,7 +301,11 @@ def main():
         log(f'{len(chosen)} packages to ship:')
 
         stage = temp / 'hotspot'
-        shutil.copytree(PAYLOAD, stage, ignore=shutil.ignore_patterns('debs', '__pycache__', '*.pyc', 'debs.sha256'))
+        shutil.copytree(PAYLOAD, stage, ignore=shutil.ignore_patterns('debs', '__pycache__', '*.pyc', 'debs.sha256', 'VERSION'))
+        version = release_tag()
+        if version:
+            (stage / 'VERSION').write_text(version + '\n', encoding='ascii', newline='\n')
+        log(f'Release: {version or "untagged build (the hotspot shows its version as unknown)"}')
         debs = stage / 'debs'
         debs.mkdir()
         cache = args.work / 'debs'

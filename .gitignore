@@ -12,3 +12,4 @@ payload/debs.sha256
 .agents/
 .claude/skills/
 skills-lock.json
+payload/VERSION

@@ -401,6 +401,162 @@ try:
     check(True, 'OLED screens rendered')
 except ImportError:
     print('SKIP OLED render (no Pillow)')
+# 7. Software updates: release check, install with backup and restore, config refresh, settings page.
+import io, tarfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hotspotupdate as hu
+fakeroot = root / 'fakeroot'
+(fakeroot / 'usr/local/lib/p25-hotspot').mkdir(parents=True)
+(fakeroot / 'usr/local/lib/p25-hotspot/hotspotconf.py').write_text('old')
+(fakeroot / 'usr/local/lib/p25-hotspot/VERSION').write_text('v0.2.0\n')
+hu.ROOT, hu.BACKUPS, hu.WORK = fakeroot, root / 'backups', root / 'work'
+hu.LOG, hu.LOCK = root / 'update.log', root / 'update.lock'
+RELEASES = {'dougbram72/wyse3040': [
+    {'tag_name': 'v0.2.0', 'draft': False, 'prerelease': True, 'html_url': 'https://github.com/x/releases/v0.2.0', 'body': 'old'},
+    {'tag_name': 'v0.10.0', 'draft': False, 'prerelease': True, 'html_url': 'https://github.com/x/releases/v0.10.0', 'body': 'Update button <b>'},
+    {'tag_name': 'v9.9.9', 'draft': True, 'html_url': '', 'body': ''},
+    {'tag_name': 'nightly', 'draft': False, 'html_url': '', 'body': ''}],
+    'dougbram72/SkywarnDV': []}
+
+
+def release_tarball(top, files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as archive:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(f'{top}/{name}'); info.size = len(data); info.mode = 0o755
+            archive.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class FakeGitHub(BaseHTTPRequestHandler):
+    def do_GET(self):
+        repo = '/'.join(self.path.split('/')[2:4])
+        if self.path.startswith('/repos/') and repo in RELEASES:
+            body = json.dumps(RELEASES[repo]).encode()
+        elif self.path == '/dougbram72/wyse3040/tar.gz/refs/tags/v0.10.0':
+            body = release_tarball('wyse3040-0.10.0', {'payload/upgrade-hotspot.sh': 'echo hi\n'})
+        else:
+            self.send_error(404); return
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def log_message(self, *a): pass
+
+
+gh = ThreadingHTTPServer(('127.0.0.1', 0), FakeGitHub)
+threading.Thread(target=gh.serve_forever, daemon=True).start()
+hu.API = hu.DOWNLOADS = f'http://127.0.0.1:{gh.server_port}'
+try:
+    check([hu.parse_version(v) for v in ('v1.2.3', '0.10.0', 'v1.2', 'nightly')] == [(1, 2, 3), (0, 10, 0), None, None], 'version parsing')
+    check(hu.latest_release('dougbram72/wyse3040')['tag'] == 'v0.10.0', 'newest release: semver order, drafts and odd tags skipped')
+    results = hu.check()
+    check([(r['name'], r['installed'], r['latest'], r['update']) for r in results] == [('hotspot', 'v0.2.0', 'v0.10.0', True)],
+          f'check: only installed parts {results}')
+    (fakeroot / 'usr/local/bin').mkdir(parents=True); (fakeroot / 'usr/local/bin/skywarndv').write_text('')
+    sky = [r for r in hu.check() if r['name'] == 'skywarndv']
+    check(sky and sky[0]['error'] == 'No releases published yet.' and not sky[0]['update'], 'SkywarnDV without releases is reported, not updated')
+    (fakeroot / 'usr/local/lib/p25-hotspot/VERSION').unlink()
+    check(hu.check()[0]['installed'] == '' and hu.check()[0]['update'], 'unknown installed version is offered the newest release')
+
+    ran, steps = [], []
+
+    def good_run(cmd, cwd=None, **k):
+        if cwd is None:
+            ran.append(cmd); return subprocess.CompletedProcess(cmd, 0, '', '')
+        ran.append((cmd, (Path(cwd) / 'VERSION').read_text().strip(), Path(cwd).name))
+        return subprocess.CompletedProcess(cmd, 0, 'Radio configuration changed: RF services restarted.\n', '')
+    summary = hu.install(progress=steps.append, run=good_run)
+    check(ran == [(['sh', 'upgrade-hotspot.sh'], 'v0.10.0', 'payload')], f'installer run from the release payload with VERSION {ran}')
+    check(summary == 'Installed Hotspot v0.10.0 (radio settings changed: RF services restarted).', f'install summary {summary!r}')
+    check(any('Downloading' in s for s in steps) and len(list(hu.BACKUPS.glob('hotspot-*.tgz'))) == 1, 'progress reported and backup kept')
+    check(not list(hu.WORK.iterdir()), 'download folder cleaned up')
+
+    (fakeroot / 'usr/local/lib/p25-hotspot/VERSION').write_text('v0.2.0\n')
+    ran.clear()
+
+    def bad_run(cmd, cwd=None, **k):
+        if cwd is None:
+            ran.append(cmd); return subprocess.CompletedProcess(cmd, 0, '', '')
+        (fakeroot / 'usr/local/lib/p25-hotspot/hotspotconf.py').write_text('half-installed')
+        return subprocess.CompletedProcess(cmd, 3, 'step 1\nstep 2 broke\n', '')
+    time.sleep(1.1)    # a new backup name
+    try:
+        hu.install(progress=steps.append, run=bad_run); message = ''
+    except hu.UpdateError as error:
+        message = str(error)
+    check('exit 3' in message and 'restored' in message and 'step 2 broke' in message, f'failed install reported {message!r}')
+    check((fakeroot / 'usr/local/lib/p25-hotspot/hotspotconf.py').read_text() == 'old', 'failed install: files restored')
+    check(['systemctl', 'daemon-reload'] in ran and ['systemctl', 'try-restart', 'p25-hotspot-dashboard.service'] in ran,
+          f'failed install: services reloaded {ran}')
+    RELEASES['dougbram72/wyse3040'] = RELEASES['dougbram72/wyse3040'][:1]
+    check(hu.install(progress=steps.append, run=good_run) == 'Everything is up to date.', 'nothing newer: nothing installed')
+
+    # Config refresh after an update.
+    hc.apply = orig_apply
+    calls.clear()
+    hc.write_files(hc.load())
+    check(hc.refresh(run=fake_run) == 'unchanged' and calls == [], 'refresh: same files, no restart')
+    (conf / 'enabled').touch()
+    (conf / 'Hotspot.ini.in').write_text((conf / 'Hotspot.ini.in').read_text() + '\n; new option\n')
+    check(hc.refresh(run=fake_run) == 'restarted' and calls and 'new option' in (conf / 'MMDVM-Host.ini').read_text(),
+          f'refresh: changed template restarts RF {calls}')
+    (conf / 'enabled').unlink()
+    (conf / 'Hotspot.ini.in').write_text((conf / 'Hotspot.ini.in').read_text() + 'X={not_a_setting}\n')
+    check(hc.refresh(run=fake_run) == 'needs-apply', 'refresh: template needing a new setting asks for Apply')
+    shutil.copy(PAYLOAD / 'Hotspot.ini.in', conf / 'Hotspot.ini.in')
+    calls.clear()
+    check(hc.refresh(run=fake_run) == 'written' and calls == [], 'refresh: RF off, files written without starting RF')
+
+    # Root helper: an update request.
+    helper.hotspotupdate.install = lambda progress: (progress('Installing Hotspot v9.0.0…'),
+        json.loads((stat / 'result.json').read_text()))[1]['message'] + ' then done'
+    (req / 'request.json').write_text(json.dumps({'id': 'upd1', 'kind': 'update', 'action': 'install', 'form': {}}))
+    check(helper.main() == 0, 'helper runs an update request')
+    res, last = json.loads((stat / 'result.json').read_text()), json.loads((stat / 'update.json').read_text())
+    check(res['ok'] and res['id'] == 'upd1' and not res.get('running') and res['message'] == 'Installing Hotspot v9.0.0… then done'
+          and last == res, f'helper reports progress, then the result {res}')
+
+    # Settings page.
+    salt = os.urandom(16)
+    (conf / 'web-password').write_text('pbkdf2_sha256$1000$%s$%s\n' % (base64.b64encode(salt).decode(),
+                                       base64.b64encode(hashlib.pbkdf2_hmac('sha256', b'correct horse', salt, 1000)).decode()))
+    RELEASES['dougbram72/wyse3040'].append({'tag_name': 'v0.3.0', 'draft': False, 'html_url': 'https://github.com/x/releases/v0.3.0',
+                                            'body': 'Adds <script>updates</script>'})
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+    env7 = dict(env, P25_HOTSPOT_ROOT=str(fakeroot), P25_HOTSPOT_GITHUB_API=hu.API, SKYWARNDV_LIB=str(root / 'no-skywarndv'))
+    server = subprocess.Popen([sys.executable, str(PAYLOAD / 'p25-hotspot-dashboard.py'), '--port', str(port), '--bind', '127.0.0.1',
+                               '--state', str(root / 'history7.json')], env=env7, stderr=subprocess.PIPE)
+    base = f'http://127.0.0.1:{port}'
+    jar.clear()
+    try:
+        for _ in range(50):
+            try:
+                fetch('/config'); break
+            except OSError:
+                time.sleep(0.2)
+        fetch('/login', {'password': 'correct horse', 'next': '/config'})
+        code, html = fetch('/config')
+        csrf = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+        check('Software updates' in html and 'Installed: Hotspot v0.2.0' in html and 'Last update' in html
+              and 'Install updates' not in html, 'settings page: versions and last update, no install before a check')
+        code, html = fetch('/config/update', {'csrf': csrf, 'action': 'check'})
+        check(code == 200 and 'v0.3.0 available' in html and 'Install updates' in html and '&lt;script&gt;' in html
+              and '<script>updates' not in html, 'check shows the release, notes escaped')
+        code, html = fetch('/config/update', {'csrf': csrf, 'action': 'install'})
+        queued = json.loads((req / 'request.json').read_text())
+        check('Updating' in html and queued['kind'] == 'update' and queued['form'] == {}, f'install queued for the root helper {queued}')
+        (req / 'request.json').unlink()
+        fetch('/config/update', {'csrf': 'wrong', 'action': 'install'})
+        check(not (req / 'request.json').exists(), 'install needs the CSRF token')
+    finally:
+        server.terminate()
+        err = server.communicate(timeout=5)[1].decode(errors='replace')
+        if 'Traceback' in err:
+            print(err); failures += 1
+finally:
+    gh.shutdown()
+
 shutil.rmtree(root, ignore_errors=True)
 print('FAILURES:', failures)
 sys.exit(1 if failures else 0)

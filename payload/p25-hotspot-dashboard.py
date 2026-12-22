@@ -31,6 +31,7 @@ import paho.mqtt.client as mqtt
 
 sys.path[:0] = ['/usr/local/lib/p25-hotspot', str(Path(__file__).resolve().parent)]
 import hotspotconf  # noqa: E402
+import hotspotupdate  # noqa: E402
 
 CONFIG = hotspotconf.CONFIG / 'MMDVM-Host.ini'
 PASSWORD_FILE = Path(os.environ.get('P25_HOTSPOT_WEBPASS', hotspotconf.CONFIG / 'web-password'))
@@ -639,9 +640,10 @@ def link_manager(data, session, settings, message=''):
 def submit_request(form, kind='hotspot', action=''):
     """Hand validated-looking settings to the root helper. Returns the request id.
 
-    kind 'hotspot' is this page's own settings; 'skywarndv' goes to SkywarnDV."""
+    kind 'hotspot' is this page's own settings; 'skywarndv' goes to SkywarnDV; 'update'
+    installs software updates and carries no settings."""
     request_id = secrets.token_hex(8)
-    fields = FORM_FIELDS if kind == 'hotspot' else tuple(skywarn.FIELDS) if skywarn else ()
+    fields = FORM_FIELDS if kind == 'hotspot' else tuple(skywarn.FIELDS) if skywarn and kind == 'skywarndv' else ()
     fd, name = tempfile.mkstemp(dir=REQUESTS, prefix='.request-')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
@@ -770,7 +772,8 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             '<code>ID,CALLSIGN,Name</code>. Your own unit ID is added automatically.</p>'
             f'<textarea name="radio_ids" rows="5" spellcheck="false">{esc(form.get("radio_ids", ""))}</textarea>{err("radio_ids")}</section>'
             '<div class="actions"><button>Apply settings</button><span class="hint">Applying stops RF for a few seconds and restarts '
-            'the hotspot services.</span></div></form>' + weather_settings(csrf, *(weather or (None, None, None))))
+            'the hotspot services.</span></div></form>' + weather_settings(csrf, *(weather or (None, None, None)))
+            + update_panel(csrf))
     script = ('<script>const d=document.querySelector("[name=duplex]"),r=document.getElementById("txrow");'
               'd.addEventListener("change",()=>{r.hidden=!d.checked})</script>')
     return shell('Hotspot settings', body, script)
@@ -827,6 +830,82 @@ def weather_settings(csrf, snap=None, form=None, errors=None):
             '<span class="hint">The test is a made-up Tornado Warning, sent with the saved settings.</span></div></form></section>')
 
 
+class UpdateCheck:
+    """The last 'Check for updates' result, kept until the dashboard restarts."""
+    lock = threading.Lock()
+    checked = 0.0
+    results = None
+
+    @classmethod
+    def run(cls):
+        results = hotspotupdate.check()
+        with cls.lock:
+            cls.checked, cls.results = time.time(), results
+        return results
+
+    @classmethod
+    def last(cls):
+        with cls.lock:
+            return cls.checked, cls.results
+
+
+def update_panel(csrf):
+    """Settings > Software updates: installed versions, the last check, the last update."""
+    parts = [f'{esc(p["label"])} {esc(hotspotupdate.installed_version(n) or "(version unknown)")}'
+             for n, p in hotspotupdate.PARTS.items() if hotspotupdate.installed(n)]
+    rows, pending = '', False
+    checked, results = UpdateCheck.last()
+    if results is not None:
+        for r in results:
+            if r['error']:
+                state = f'<span class="error">{esc(r["error"])}</span>'
+            elif r['update']:
+                pending = True
+                link = f' · <a href="{esc(r["url"])}" target="_blank" rel="noopener">release notes</a>' if r['url'].startswith('https://') else ''
+                notes = (f'<details><summary>What’s new</summary><pre class="notes">{esc(r["notes"])}</pre></details>'
+                         if r['notes'].strip() else '')
+                state = f'<strong>{esc(r["latest"])} available</strong>{link}{notes}'
+            else:
+                state = f'Up to date ({esc(r["latest"])})'
+            rows += f'<li><span class="part">{esc(r["label"])}</span> {state}</li>'
+        rows = (f'<p class="hint">Checked {esc(time.strftime("%H:%M", time.localtime(checked)))}:</p>'
+                f'<ul class="updates">{rows}</ul>')
+    last = ''
+    try:
+        done = json.loads((STATUS / 'update.json').read_text(encoding='utf-8'))
+        when = dt.datetime.fromisoformat(done['time']).astimezone().strftime('%Y-%m-%d %H:%M')
+        last = (f'<p class="banner{"" if done.get("ok") else " error"}">Last update ({esc(when)}): '
+                f'{esc(done.get("message", ""))}</p>')
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    install = ('<button name="action" value="install">Install updates</button>'
+               '<span class="hint">Downloads from GitHub and installs. The dashboard restarts (sign in again '
+               'afterwards); RF stops for a few seconds only if the radio configuration changed.</span>') if pending else ''
+    return ('<section class="panel updatesform" id="updates"><h2>Software updates</h2>'
+            f'<p>Installed: {" · ".join(parts)}</p>{last}{rows}'
+            f'<form method="post" action="/config/update"><input type="hidden" name="csrf" value="{esc(csrf)}">'
+            '<div class="actions"><button name="action" value="check" class="secondary">Check for updates</button>'
+            f'{install}</div></form></section>')
+
+
+def updating_page(request_id, csrf):
+    body = (config_header(True, csrf) + '<section class="panel narrow"><h2 id="state">Updating…</h2>'
+            '<p id="detail">Starting the update.</p>'
+            '<p class="hint">Keep this page open. The dashboard restarts during the update, so the page may '
+            'pause for a moment.</p><p><a href="/config#updates">Back to settings</a></p></section>')
+    script = ('<script>const id=' + json.dumps(request_id) + ',t0=Date.now(),'
+              's=document.getElementById("state"),d=document.getElementById("detail");'
+              'async function poll(){try{const r=await fetch("/config/result?id="+id,{cache:"no-store"});'
+              'if(r.status===403){s.textContent="The dashboard restarted";'
+              'd.innerHTML="Sign in again to see how the update went: <a href=\"/config#updates\">Settings</a>.";return}'
+              'if(r.status===200){const j=await r.json();d.textContent=j.message;'
+              'if(!j.running){s.textContent=j.ok?"Update installed":"Update failed";return}}}catch(e){}'
+              'if(Date.now()-t0>2700000){s.textContent="No answer from the hotspot";'
+              'd.textContent="As root, check: journalctl -u p25-hotspot-apply";return}'
+              'setTimeout(poll,2000)}poll()</script>')
+    return shell('Updating', body, script)
+
+
 def applying_page(request_id, csrf, heading='Applying settings…',
                   detail='The hotspot is stopping RF, writing its configuration and restarting services.'):
     body = (config_header(True, csrf) + f'<section class="panel narrow"><h2 id="state">{esc(heading)}</h2>'
@@ -842,7 +921,7 @@ def applying_page(request_id, csrf, heading='Applying settings…',
     return shell('Applying settings', body, script)
 
 
-FORM_CSS = '''.weatherform{margin-top:16px}.weatherform>.grid{margin-top:8px}.weatherform .grid .panel{background:#142025}button.secondary{background:#28353b;color:#e9f1f1}a{color:#82cbbb}pre,code{background:#0d1316;border-radius:6px;padding:2px 6px}pre{padding:10px 12px}label{display:block;margin:0 0 14px;color:#aebfc2;font-size:13px}label small{display:block;color:#93a6ad;font-size:12px;margin-top:3px}input,select,textarea{display:block;width:100%;margin-top:5px;padding:9px 10px;background:#0f171b;color:#e9f1f1;border:1px solid #33464d;border-radius:8px;font:inherit}textarea{font:13px ui-monospace,monospace}input:focus,select:focus,textarea:focus{outline:2px solid #5fc8b1;border-color:transparent}.check{display:flex;gap:10px;align-items:flex-start}.check input{width:auto;margin:3px 0 0}.check span{color:#e9f1f1}.bad input,.bad select{border-color:#e48a7c}.error{color:#f0a597}.banner{background:#1d3a31;border:1px solid #2f6b58;border-radius:10px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a221f;border-color:#7b3d33;color:#f6c4ba}button{background:#5fc8b1;color:#0d1a17;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}button.link{background:none;color:#82cbbb;padding:0;font-weight:400;font-size:12px}.inline{display:inline}.narrow{max-width:460px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.hint{color:#93a6ad;font-size:13px;margin-bottom:10px}details{margin-top:6px}summary{cursor:pointer;color:#82cbbb;margin-bottom:12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.grid .panel h2{margin-bottom:16px}.grid{row-gap:16px}'''
+FORM_CSS = '''.updatesform{margin-top:16px}.updates{list-style:none;padding:0;margin:0 0 12px}.updates li{margin:0 0 8px}.updates .part{display:inline-block;min-width:90px;color:#aebfc2}.notes{white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto}.weatherform{margin-top:16px}.weatherform>.grid{margin-top:8px}.weatherform .grid .panel{background:#142025}button.secondary{background:#28353b;color:#e9f1f1}a{color:#82cbbb}pre,code{background:#0d1316;border-radius:6px;padding:2px 6px}pre{padding:10px 12px}label{display:block;margin:0 0 14px;color:#aebfc2;font-size:13px}label small{display:block;color:#93a6ad;font-size:12px;margin-top:3px}input,select,textarea{display:block;width:100%;margin-top:5px;padding:9px 10px;background:#0f171b;color:#e9f1f1;border:1px solid #33464d;border-radius:8px;font:inherit}textarea{font:13px ui-monospace,monospace}input:focus,select:focus,textarea:focus{outline:2px solid #5fc8b1;border-color:transparent}.check{display:flex;gap:10px;align-items:flex-start}.check input{width:auto;margin:3px 0 0}.check span{color:#e9f1f1}.bad input,.bad select{border-color:#e48a7c}.error{color:#f0a597}.banner{background:#1d3a31;border:1px solid #2f6b58;border-radius:10px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a221f;border-color:#7b3d33;color:#f6c4ba}button{background:#5fc8b1;color:#0d1a17;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}button.link{background:none;color:#82cbbb;padding:0;font-weight:400;font-size:12px}.inline{display:inline}.narrow{max-width:460px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.hint{color:#93a6ad;font-size:13px;margin-bottom:10px}details{margin-top:6px}summary{cursor:pointer;color:#82cbbb;margin-bottom:12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.grid .panel h2{margin-bottom:16px}.grid{row-gap:16px}'''
 
 
 def main():
@@ -1006,8 +1085,24 @@ def main():
                 self.reply(applying_page(request_id, session['csrf']))
             elif path == '/config/weather' and skywarn:
                 self.weather(form, session)
+            elif path == '/config/update':
+                self.update(form, session)
             else:
                 self.send_error(404)
+
+        def update(self, form, session):
+            """Check GitHub for releases (here), or hand an install to the root helper."""
+            if form.get('action') == 'install':
+                try:
+                    request_id = submit_request({}, kind='update', action='install')
+                except OSError as error:
+                    logging.error('Cannot queue the update: %s', error)
+                    self.redirect('/config#updates')
+                    return
+                self.reply(updating_page(request_id, session['csrf']))
+                return
+            UpdateCheck.run()
+            self.redirect('/config#updates')
 
         def weather(self, form, session):
             """Save SkywarnDV settings, or send a test alert, through the root helper."""

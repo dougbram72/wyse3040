@@ -25,8 +25,9 @@ cp "$media/ysfgateway-override.conf" "$target/etc/systemd/system/ysfgateway.serv
 cp "$media/mosquitto.conf" "$target/etc/mosquitto/conf.d/p25-hotspot.conf"
 cp "$media/Hotspot.ini.in" "$media/Gateway.ini.in" "$media/YSFGateway.ini.in" \
     "$media/P25Hosts.json" "$media/YSFHosts.json" "$target$config/"
-cp "$media/hotspotconf.py" "$target/usr/local/lib/p25-hotspot/hotspotconf.py"
-for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-hosts-update; do
+cp "$media/hotspotconf.py" "$media/hotspotupdate.py" "$target/usr/local/lib/p25-hotspot/"
+[ -f "$media/VERSION" ] && cp "$media/VERSION" "$target/usr/local/lib/p25-hotspot/VERSION"
+for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-hosts-update p25-hotspot-update; do
     cp "$media/$tool" "$target/usr/local/sbin/$tool"
     chmod 0755 "$target/usr/local/sbin/$tool"
 done

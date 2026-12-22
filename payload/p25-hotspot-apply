@@ -9,6 +9,8 @@ root-owned /run/p25-hotspot-status directory.
 
 Requests of kind "skywarndv" carry settings for the optional SkywarnDV add-on;
 they are handed to `skywarndv settings-apply`, which validates them itself.
+Requests of kind "update" install the newest software releases (hotspotupdate);
+they carry no settings, and progress is reported in result.json while it runs.
 """
 import datetime as dt
 import json
@@ -21,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, '/usr/local/lib/p25-hotspot')
 import hotspotconf  # noqa: E402
+import hotspotupdate  # noqa: E402
 
 REQUESTS = Path(os.environ.get('P25_HOTSPOT_REQUESTS', '/run/p25-hotspot-config'))
 STATUS = Path(os.environ.get('P25_HOTSPOT_STATUS', '/run/p25-hotspot-status'))
@@ -51,13 +54,13 @@ def read_request():
     return request
 
 
-def write_status(result):
+def write_status(result, name='result.json'):
     STATUS.mkdir(mode=0o755, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=STATUS, prefix='.result-')
+    fd, temp = tempfile.mkstemp(dir=STATUS, prefix='.result-')
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         json.dump(result, handle)
-    os.chmod(name, 0o644)
-    os.replace(name, STATUS / 'result.json')
+    os.chmod(temp, 0o644)
+    os.replace(temp, STATUS / name)
 
 
 def apply_skywarndv(request):
@@ -75,6 +78,26 @@ def apply_skywarndv(request):
         return {'ok': False, 'message': 'SkywarnDV gave no answer: ' + (proc.stderr.strip()[-300:] or f'exit {proc.returncode}')}
 
 
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def apply_update(request_id):
+    """Install software updates, reporting each step; the last result is also kept in update.json."""
+    def progress(message):
+        write_status({'ok': None, 'running': True, 'message': message, 'id': request_id, 'time': now()})
+    try:
+        result = {'ok': True, 'message': hotspotupdate.install(progress=progress)}
+    except hotspotupdate.UpdateError as error:
+        result = {'ok': False, 'message': str(error)}
+    except Exception as error:  # report every failure back to the page
+        result = {'ok': False, 'message': f'Update failed: {error}'}
+    result.update(id=request_id, time=now())
+    write_status(result)
+    write_status(result, 'update.json')
+    return result
+
+
 def main():
     request_id = ''
     try:
@@ -82,6 +105,10 @@ def main():
         if request is None:
             return 0
         request_id = str(request.get('id', ''))[:64]
+        if request.get('kind') == 'update':
+            result = apply_update(request_id)
+            print(result['message'])
+            return 0 if result['ok'] else 1
         if request.get('kind') == 'skywarndv':
             result = apply_skywarndv(request)
             result.update(id=request_id, time=dt.datetime.now(dt.timezone.utc).isoformat())

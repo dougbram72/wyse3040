@@ -1,11 +1,12 @@
 #!/bin/sh
-# Bring an installed Wyse hotspot up to this payload: settings page, P25 and
-# YSF modes, link manager. Copy this payload folder (with debs/) to the hotspot, then run
-# as root from inside it:
+# Bring an installed Wyse hotspot up to this payload. Settings > Software updates on the
+# dashboard (or p25-hotspot-update install) runs this from a downloaded release. By hand:
+# copy this payload folder (with debs/ if ysfclients is not installed yet) to the hotspot,
+# then run as root from inside it:
 #   sh upgrade-hotspot.sh
-# RF services are not restarted. Existing settings are kept; YSF stays off
-# until it is turned on from the settings page (or p25-hotspot-setup), which
-# also regenerates the ini files.
+# Existing settings are kept. The radio configuration is rebuilt from them and the new
+# templates; the RF services are restarted only if that changed what they read.
+# YSF stays off until it is turned on from the settings page (or p25-hotspot-setup).
 set -eu
 cd "$(dirname "$0")"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (su -)."; exit 1; }
@@ -25,21 +26,19 @@ for file in Hotspot.ini.in Gateway.ini.in YSFGateway.ini.in; do
     install -m 0644 "$file" "$config/$file"
 done
 [ -f "$config/YSFHosts.json" ] || install -m 0644 YSFHosts.json "$config/YSFHosts.json"
-# P25Gateway now reads the startup talkgroup from P25Hosts.json; build it from
-# the saved settings (or the payload default) without waiting for an Apply.
-python3 - "$config" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, '.')
-import hotspotconf
-(Path(sys.argv[1]) / 'P25Hosts.json').write_text(hotspotconf.p25_hosts(hotspotconf.load()))
-PY
 # Retire the YSF-only list updater from the first YSF build.
 systemctl disable --now p25-ysf-hosts-update.timer 2>/dev/null || true
 rm -f /etc/systemd/system/p25-ysf-hosts-update.service /etc/systemd/system/p25-ysf-hosts-update.timer \
     /usr/local/sbin/p25-ysf-hosts-update
 install -D -m 0644 hotspotconf.py /usr/local/lib/p25-hotspot/hotspotconf.py
-for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-hosts-update; do
+install -m 0644 hotspotupdate.py /usr/local/lib/p25-hotspot/hotspotupdate.py
+# The release this is (written by the updater and the ISO builder); none = unknown.
+if [ -f VERSION ]; then
+    install -m 0644 VERSION /usr/local/lib/p25-hotspot/VERSION
+else
+    rm -f /usr/local/lib/p25-hotspot/VERSION
+fi
+for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-hosts-update p25-hotspot-update; do
     install -m 0755 "$tool" "/usr/local/sbin/$tool"
 done
 install -m 0755 p25-hotspot-dashboard.py /usr/local/lib/p25-hotspot-dashboard/dashboard.py
@@ -60,6 +59,13 @@ if id p25ysf >/dev/null 2>&1 && ! pgrep -u p25ysf >/dev/null; then
     rm -rf /var/lib/p25-hotspot-ysf
     userdel p25ysf
 fi
+# Rebuild the radio configuration from the saved settings and the new templates.
+case "$(python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/p25-hotspot"); import hotspotconf; print(hotspotconf.refresh())')" in
+    restarted) echo "Radio configuration changed: RF services restarted." ;;
+    written) echo "Radio configuration updated (RF is off)." ;;
+    needs-apply) echo "Apply your settings on the settings page to use the new radio options." ;;
+    *) echo "Radio configuration unchanged." ;;
+esac
 systemctl restart p25-hotspot-dashboard.service
 echo "Hotspot software updated. Settings: http://$(hostname -I | cut -d' ' -f1):8080/config"
 [ -f "$config/web-password" ] || echo "Set the settings page password with: p25-hotspot-webpass"

@@ -45,6 +45,31 @@ replace in setup: callsign `N0CALL`, ID `1234567`, 438.800 MHz simplex, NAC 293.
 
 Pick a frequency allowed for hotspots in your local band plan.
 
+## Updates
+
+You don't need a new ISO to update. On the settings page, **Software updates**
+shows the installed version. **Check for updates** asks GitHub for the newest
+release, and **Install updates** downloads and installs it. If SkywarnDV is
+installed, it is updated the same way from its own releases. Over SSH, as root:
+
+```
+p25-hotspot-update            # what is installed and what is available
+p25-hotspot-update install
+```
+
+Only tagged releases (`vX.Y.Z` on the Releases page) are offered, never
+unreleased changes on `main`. An update keeps your settings and backs up the files it
+replaces to `/var/backups/p25-hotspot-update/`. If the installer fails, the
+backup is put back. The radio configuration is rebuilt from your saved
+settings, and the RF services restart only if that changed it. The log is
+`/var/log/p25-hotspot-update.log`.
+
+A hotspot installed before updates existed shows its version as unknown and
+is offered the newest release.
+
+To publish an update, tag the commit and create a GitHub release for the tag
+(for example `v0.3.0`). Hotspots see it at their next check.
+
 ## Weather alerts (optional, US only)
 
 [SkywarnDV](https://github.com/dougbram72/SkywarnDV) is a port of
@@ -87,7 +112,9 @@ The script:
   libraries, with their dependencies, from Debian and from
   [MW0MWZ/MMDVM_DEB](https://github.com/MW0MWZ/MMDVM_DEB) (pinned to a tested commit);
 - checks each package against its index;
-- adds the payload and a default boot entry for BIOS and UEFI.
+- adds the payload and a default boot entry for BIOS and UEFI;
+- records the release (from an exact `vX.Y.Z` tag with no local changes to `payload/`)
+  so the installed hotspot knows its version.
 
 Downloads are cached in `build/work/`. Use `--iso <file>` to start from a
 netinst image you already have.
@@ -98,7 +125,8 @@ netinst image you already have.
 |---|---|
 | `payload/` | Everything installed on the hotspot: scripts, systemd units, templates |
 | `payload/preseed.cfg`, `payload/install.sh` | Run by the Debian installer |
-| `payload/upgrade-hotspot.sh` | Upgrades an installed hotspot in place: copy `payload/` over and run it as root |
+| `payload/upgrade-hotspot.sh` | Upgrades an installed hotspot in place; the updater runs it from a downloaded release (or copy `payload/` over and run it as root) |
+| `payload/hotspotupdate.py`, `payload/p25-hotspot-update` | Software updates from GitHub releases (settings page and shell) |
 | `payload/README-OLED.txt` | On-device notes: OLED, YSF, link manager, logs |
 | `build/build-iso.py` | Builds the installer ISO |
 | `test_config.py` | Offline tests: `python test_config.py payload <font.ttf> <scratch dir>` |
