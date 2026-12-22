@@ -529,7 +529,8 @@ class Sessions:
 
 FORM_FIELDS = ('callsign', 'radio_id', 'duplex', 'rx', 'tx', 'nac', 'modem', 'baud', 'oled', 'enabled',
                'p25_enabled', 'tg', 'tg_name', 'reflector_host', 'reflector_port', 'radio_ids',
-               'ysf_enabled', 'ysf_startup', 'ysf_revert', 'ysf_tx_level', *hotspotconf.MODEM_FIELDS)
+               'ysf_enabled', 'ysf_startup', 'ysf_revert', 'ysf_tx_level', 'p25_any_id', 'ysf_self_only',
+               *hotspotconf.MODEM_FIELDS)
 
 _catalogs = {}
 
@@ -741,6 +742,8 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             + '</section>'
             '<section class="panel"><h2>P25</h2>'
             + check('p25_enabled', 'P25 mode')
+            + check('p25_any_id', 'Allow any unit ID', 'Open to every P25 radio on your frequency and NAC; '
+                    'the ID list below then only supplies names')
             + text('tg', 'Startup talkgroup', inputmode='numeric')
             + text('tg_name', 'Talkgroup name', 'Optional; blank uses the name from the reflector list', maxlength=16)
             + text('reflector_host', 'Reflector address',
@@ -749,6 +752,7 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             + '</section>'
             '<section class="panel"><h2>YSF (System Fusion)</h2>'
             + check('ysf_enabled', 'YSF mode', 'Shares the frequency with P25; the modem follows whichever mode it hears')
+            + check('ysf_self_only', 'Only my callsign', 'Off lets any Fusion radio on your frequency use the hotspot')
             + text('ysf_startup', 'Startup room', 'Room name from the YSF list, e.g. US-JSS-Parrot. Type to search; blank stays unlinked.',
                    list='ysf-rooms', maxlength=16, autocomplete='off', spellcheck='false')
             + f'<datalist id="ysf-rooms">{rooms}</datalist>'
@@ -761,7 +765,8 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             + '<details><summary>Advanced: polarity, timing, offsets and levels</summary><div class="cols">' + advanced + '</div></details>'
             + '</section></div>'
             '<section class="panel ids"><h2>Allowed P25 unit IDs</h2>'
-            '<p class="hint">MMDVM-Host drops RF voice from unit IDs that are missing from this list. One radio per line: '
+            '<p class="hint">MMDVM-Host drops RF voice from unit IDs that are missing from this list, unless '
+            '“Allow any unit ID” is on. It also gives the names shown for calls. One radio per line: '
             '<code>ID,CALLSIGN,Name</code>. Your own unit ID is added automatically.</p>'
             f'<textarea name="radio_ids" rows="5" spellcheck="false">{esc(form.get("radio_ids", ""))}</textarea>{err("radio_ids")}</section>'
             '<div class="actions"><button>Apply settings</button><span class="hint">Applying stops RF for a few seconds and restarts '

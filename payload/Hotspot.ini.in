@@ -43,7 +43,7 @@ YSFTXLevel={ysf_tx_level}
 [System Fusion]
 Enable={ysf_enabled}
 LowDeviation=0
-SelfOnly=0
+SelfOnly={ysf_self_only}
 TXHang=4
 RemoteGateway=0
 
@@ -51,7 +51,7 @@ RemoteGateway=0
 Enable={p25_enabled}
 NAC={nac}
 SelfOnly=0
-OverrideUIDCheck=0
+OverrideUIDCheck={p25_any_id}
 RemoteGateway=0
 TXHang=5
 

@@ -25,7 +25,7 @@ P25_SERVICE = 'p25gateway.service'
 YSF_SERVICE = 'ysfgateway.service'
 SERVICES = ('mmdvmhost.service', P25_SERVICE, YSF_SERVICE)
 OLED_SERVICE = 'p25-oled.service'
-FLAGS = ('duplex', 'oled', 'enabled', 'p25_enabled', 'ysf_enabled')
+FLAGS = ('duplex', 'oled', 'enabled', 'p25_enabled', 'ysf_enabled', 'p25_any_id', 'ysf_self_only')
 BAUDS = ('115200', '460800', '500000')
 MAX_RADIO_IDS = 500
 
@@ -41,6 +41,8 @@ DEFAULTS = {
     'reflector_host': '', 'reflector_port': '',
     'radio_ids': [],
     'p25_enabled': True, 'ysf_enabled': False,
+    # Open access: any P25 unit ID (MMDVM-Host OverrideUIDCheck), and YSF from own callsign only (SelfOnly).
+    'p25_any_id': False, 'ysf_self_only': False,
     'ysf_startup': '', 'ysf_revert': '0', 'ysf_tx_level': '50',
 }
 
@@ -102,6 +104,8 @@ def _from_ini():
     take('rx', 'Modem', 'RXFrequency', int)
     take('tx', 'Modem', 'TXFrequency', int)
     take('nac', 'P25', 'NAC')
+    take('p25_any_id', 'P25', 'OverrideUIDCheck', lambda v: v.strip() == '1')
+    take('ysf_self_only', 'System Fusion', 'SelfOnly', lambda v: v.strip() == '1')
     take('modem', 'Modem', 'UARTPort')
     take('baud', 'Modem', 'UARTSpeed')
     for field, (key, _) in MODEM_FIELDS.items():
@@ -192,6 +196,8 @@ def validate(form, ports, current_modem=''):
     values['enabled'] = get('enabled') in ('on', '1', 'true', 'yes')
     values['p25_enabled'] = get('p25_enabled') in ('on', '1', 'true', 'yes')
     values['ysf_enabled'] = get('ysf_enabled') in ('on', '1', 'true', 'yes')
+    values['p25_any_id'] = get('p25_any_id') in ('on', '1', 'true', 'yes')
+    values['ysf_self_only'] = get('ysf_self_only') in ('on', '1', 'true', 'yes')
     if not (values['p25_enabled'] or values['ysf_enabled']):
         errors['p25_enabled'] = 'Turn on P25, YSF or both.'
 
