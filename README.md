@@ -42,6 +42,10 @@ replace in setup: callsign `N0CALL`, ID `1234567`, 438.800 MHz simplex, NAC 293.
 - **YSF:** off by default, with no startup room (stays unlinked until you pick one
   in the link manager or with Wires-X). US-JSS-Parrot (27772) and US-PA Parrot
   (22022) are good first tests.
+- **Parrot:** on by default, a local echo test that needs no internet. Key up on
+  P25 talkgroup 10, or link YSF to room ZZ Parrot (00001) from the link manager or
+  Wires-X, and the hotspot plays your transmission back. The Parrot checkbox on the
+  settings page turns it off.
 
 Pick a frequency allowed for hotspots in your local band plan.
 

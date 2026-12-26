@@ -45,7 +45,9 @@ Enable=1
 Port=42000
 Hosts=/var/lib/p25-hotspot-hosts/YSFHosts.json
 ReloadTime=60
-ParrotPort=0
+# Local parrot (echo test) as room "ZZ Parrot" (00001); port 0 turns it off.
+ParrotAddress=127.0.0.1
+ParrotPort={ysf_parrot_port}
 YSF2DMRPort=0
 YSF2NXDNPort=0
 YSF2P25Port=0

@@ -23,9 +23,17 @@ HOSTS = Path(os.environ.get('P25_HOTSPOT_HOSTS', '/var/lib/p25-hotspot-hosts'))
 P25_SEED = {10100: ('World Wide', 'dvgateway.m1geo.com', 41000)}
 P25_SERVICE = 'p25gateway.service'
 YSF_SERVICE = 'ysfgateway.service'
-SERVICES = ('mmdvmhost.service', P25_SERVICE, YSF_SERVICE)
+# Local echo test: P25Gateway sends PARROT_TG to P25Parrot and YSFGateway offers the
+# "ZZ Parrot" room (YSF_PARROT_ID) from YSFParrot, each on its own loopback port.
+P25_PARROT_SERVICE = 'p25-hotspot-p25parrot.service'
+YSF_PARROT_SERVICE = 'p25-hotspot-ysfparrot.service'
+P25_PARROT_PORT = 42011
+YSF_PARROT_PORT = 42012
+PARROT_TG = 10
+YSF_PARROT_ID = '00001'
+SERVICES = ('mmdvmhost.service', P25_SERVICE, YSF_SERVICE, P25_PARROT_SERVICE, YSF_PARROT_SERVICE)
 OLED_SERVICE = 'p25-oled.service'
-FLAGS = ('duplex', 'oled', 'enabled', 'p25_enabled', 'ysf_enabled', 'p25_any_id', 'ysf_self_only')
+FLAGS = ('duplex', 'oled', 'enabled', 'p25_enabled', 'ysf_enabled', 'p25_any_id', 'ysf_self_only', 'parrot')
 BAUDS = ('115200', '460800', '500000')
 MAX_RADIO_IDS = 500
 
@@ -43,6 +51,8 @@ DEFAULTS = {
     'p25_enabled': True, 'ysf_enabled': False,
     # Open access: any P25 unit ID (MMDVM-Host OverrideUIDCheck), and YSF from own callsign only (SelfOnly).
     'p25_any_id': False, 'ysf_self_only': False,
+    # Local parrot (echo test) on P25 TG 10 and the YSF "ZZ Parrot" room.
+    'parrot': True,
     'ysf_startup': '', 'ysf_revert': '0', 'ysf_tx_level': '50',
 }
 
@@ -198,6 +208,7 @@ def validate(form, ports, current_modem=''):
     values['ysf_enabled'] = get('ysf_enabled') in ('on', '1', 'true', 'yes')
     values['p25_any_id'] = get('p25_any_id') in ('on', '1', 'true', 'yes')
     values['ysf_self_only'] = get('ysf_self_only') in ('on', '1', 'true', 'yes')
+    values['parrot'] = get('parrot') in ('on', '1', 'true', 'yes')
     if not (values['p25_enabled'] or values['ysf_enabled']):
         errors['p25_enabled'] = 'Turn on P25, YSF or both.'
 
@@ -332,6 +343,10 @@ def render_files(values):
     # YSFGateway announces RPT for a duplex repeater and ND for a simplex hotspot.
     template_values['ysf_suffix'] = 'RPT' if values['duplex'] else 'ND'
     template_values['ysf_revert_enable'] = int(int(values['ysf_revert']) > 0)
+    # Port 0 tells the gateways there is no parrot.
+    parrot = values.get('parrot', True)
+    template_values['p25_parrot_port'] = P25_PARROT_PORT if parrot else 0
+    template_values['ysf_parrot_port'] = YSF_PARROT_PORT if parrot else 0
     files = {target: (CONFIG / template).read_text(encoding='ascii').format(**template_values)
              for template, target in (('Hotspot.ini.in', 'MMDVM-Host.ini'), ('Gateway.ini.in', 'P25Gateway.ini'),
                                       ('YSFGateway.ini.in', 'YSFGateway.ini'))}
@@ -351,13 +366,17 @@ def write_files(values):
 
 
 def wanted_services(values):
-    """RF units the settings ask for, in start order (gateways before MMDVM-Host)."""
-    units = []
+    """RF units the settings ask for, in start order (parrots, then gateways, then MMDVM-Host)."""
+    parrots, gateways = [], []
     if values.get('p25_enabled', True):
-        units.append(P25_SERVICE)
+        gateways.append(P25_SERVICE)
+        if values.get('parrot', True):
+            parrots.append(P25_PARROT_SERVICE)
     if values.get('ysf_enabled'):
-        units.append(YSF_SERVICE)
-    return units + ['mmdvmhost.service']
+        gateways.append(YSF_SERVICE)
+        if values.get('parrot', True):
+            parrots.append(YSF_PARROT_SERVICE)
+    return parrots + gateways + ['mmdvmhost.service']
 
 
 def apply(values, run=None):

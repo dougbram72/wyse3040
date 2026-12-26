@@ -44,7 +44,8 @@ done
 install -m 0755 p25-hotspot-dashboard.py /usr/local/lib/p25-hotspot-dashboard/dashboard.py
 install -m 0755 p25-oled.py /usr/local/lib/p25-oled/p25-oled.py
 install -m 0644 p25-hotspot-dashboard.service p25-hotspot-apply.path p25-hotspot-apply.service \
-    p25-hotspot-hosts-update.service p25-hotspot-hosts-update.timer /etc/systemd/system/
+    p25-hotspot-hosts-update.service p25-hotspot-hosts-update.timer \
+    p25-hotspot-p25parrot.service p25-hotspot-ysfparrot.service /etc/systemd/system/
 install -D -m 0644 mmdvmhost-override.conf /etc/systemd/system/mmdvmhost.service.d/10-hotspot.conf
 install -D -m 0644 p25gateway-override.conf /etc/systemd/system/p25gateway.service.d/10-hotspot.conf
 install -D -m 0644 ysfgateway-override.conf /etc/systemd/system/ysfgateway.service.d/10-hotspot.conf

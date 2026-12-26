@@ -32,6 +32,9 @@ Port=6820
 HostsFile1=/var/lib/p25-hotspot/P25Hosts.json
 HostsFile2=/var/lib/p25-hotspot-hosts/P25Hosts.txt
 ReloadTime=60
+# Local parrot (echo test) on TG 10; port 0 turns it off.
+ParrotAddress=127.0.0.1
+ParrotPort={p25_parrot_port}
 Static={tg}
 RFHangTime=120
 NetHangTime=60

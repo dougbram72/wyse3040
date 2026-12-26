@@ -79,7 +79,9 @@ check(json.loads(hc.p25_hosts(vals_blank))['reflectors'] == [], 'listed TG left 
 check((conf / 'local-radio-ids.csv').read_text() == '1234567,N0CALL,Alex\n3100001,KF0XYZ,Pat\n', 'radio id csv')
 check((conf / 'enabled').exists() and (conf / 'oled-enabled').exists(), 'enabled + oled flags')
 check([c[1] for c in calls] == ['disable', 'enable', 'enable'], f'systemctl sequence {calls}')
-check(calls[1][3:] == ('p25gateway.service', 'mmdvmhost.service') and 'ysfgateway.service' in calls[0], 'P25 only: no YSF gateway started')
+check(calls[1][3:] == ('p25-hotspot-p25parrot.service', 'p25gateway.service', 'mmdvmhost.service') and 'ysfgateway.service' in calls[0]
+      and 'p25-hotspot-ysfparrot.service' in calls[0], 'P25 only: no YSF gateway or YSF parrot started')
+check(gw['Network']['ParrotAddress'] == '127.0.0.1' and gw['Network']['ParrotPort'] == '42011', 'P25 parrot on by default')
 check(ini['System Fusion']['Enable'] == '0' and ini['P25']['Enable'] == '1' and ini['P25 Network']['Enable'] == '1', 'P25-only mode sections')
 check(ini['P25']['OverrideUIDCheck'] == '0' and ini['System Fusion']['SelfOnly'] == '0', 'access defaults: ID list enforced, YSF open')
 vals_open, errs = hc.validate(dict(new, p25_any_id='on', ysf_self_only='on'), [PORT_ID], cur['modem'])
@@ -107,7 +109,17 @@ check(yg['Network']['Startup'] == 'US-JSS-Parrot' and yg['Network']['InactivityT
       'YSFGateway.ini rendered')
 check( yg['General']['RptPort'] == ini['System Fusion Network']['LocalPort']
       and yg['General']['LocalPort'] == ini['System Fusion Network']['GatewayPort'], 'YSF ports line up with MMDVM-Host')
-check(calls[1][3:] == ('p25gateway.service', 'ysfgateway.service', 'mmdvmhost.service'), f'P25+YSF services {calls}')
+check(calls[1][3:] == ('p25-hotspot-p25parrot.service', 'p25-hotspot-ysfparrot.service', 'p25gateway.service', 'ysfgateway.service',
+      'mmdvmhost.service'), f'P25+YSF services {calls}')
+check(yg['YSF Network']['ParrotAddress'] == '127.0.0.1' and yg['YSF Network']['ParrotPort'] == '42012', 'YSF parrot room on by default')
+vals_np, errs = hc.validate(dict(ysf, parrot=''), [PORT_ID], cur['modem'])
+calls.clear(); hc.apply(vals_np, run=fake_run)
+gw_np = configparser.ConfigParser(interpolation=None); gw_np.read(conf / 'P25Gateway.ini')
+yg_np = configparser.ConfigParser(interpolation=None); yg_np.read(conf / 'YSFGateway.ini')
+check(not errs and gw_np['Network']['ParrotPort'] == '0' and yg_np['YSF Network']['ParrotPort'] == '0'
+      and calls[1][3:] == ('p25gateway.service', 'ysfgateway.service', 'mmdvmhost.service')
+      and not hc.load()['parrot'] and hc.form_values(hc.load())['parrot'] == '', 'parrot off: ports 0, no parrot services, saved')
+hc.apply(vals, run=fake_run)
 check(yg['Remote Commands']['Enable'] == '1' and yg['YSF Network']['Hosts'] == '/var/lib/p25-hotspot-hosts/YSFHosts.json', 'YSFGateway takes remote commands')
 only = dict(ysf, p25_enabled='', duplex='', ysf_revert='0')
 vals, errs = hc.validate(only, [PORT_ID], cur['modem'])
@@ -115,7 +127,7 @@ calls.clear(); hc.apply(vals, run=fake_run)
 ini = configparser.ConfigParser(interpolation=None); ini.read(conf / 'MMDVM-Host.ini')
 yg = configparser.ConfigParser(interpolation=None); yg.read(conf / 'YSFGateway.ini')
 check(ini['P25']['Enable'] == '0' and ini['P25 Network']['Enable'] == '0' and ini['System Fusion']['Enable'] == '1'
-      and calls[1][3:] == ('ysfgateway.service', 'mmdvmhost.service'), 'YSF-only mode')
+      and calls[1][3:] == ('p25-hotspot-ysfparrot.service', 'ysfgateway.service', 'mmdvmhost.service'), 'YSF-only mode')
 check(yg['General']['Suffix'] == 'ND' and yg['Network']['Revert'] == '0', 'simplex suffix and no revert')
 check(hc.load()['ysf_enabled'] and not hc.load()['p25_enabled'], 'mode flags saved')
 check('p25_enabled' in hc.validate(dict(ysf, p25_enabled='', ysf_enabled=''), [PORT_ID])[1], 'no mode at all rejected')
@@ -212,6 +224,7 @@ try:
     check('name="ysf_enabled"' in html and '<option value="US-JSS-PARROT">27772 · Audio Testing</option>' in html
           and 'name="p25_enabled" checked' in html, 'settings form has P25/YSF panels and room list')
     check('name="p25_any_id"' in html and 'name="ysf_self_only"' in html, 'settings form has access checkboxes')
+    check('name="parrot" checked' in html, 'settings form has parrot checkbox, on by default')
     csrf = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
     current = hc.form_values(hc.load())
     good = dict(current, csrf=csrf, rx='438.800', duplex='', tg='40046', enabled='on')
@@ -260,6 +273,13 @@ try:
     check('pick a room from the list' in html and len(publog.read_text().splitlines()) == 6, 'unknown target and mode refused')
     code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': '10100', 'action': 'link'}, {'Origin': 'http://evil.example'})
     check(code == 400 and len(publog.read_text().splitlines()) == 6, 'cross-origin link refused')
+    code, html = fetch('/')
+    check('<option value="10">Parrot (local echo test)</option>' in html and '<option value="00001">ZZ Parrot · Local echo test</option>' in html,
+          'link manager offers both parrots')
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': 'parrot', 'action': 'link'})
+    code, html = fetch('/link', {'csrf': csrf, 'mode': 'ysf', 'target': 'zz parrot', 'action': 'link'})
+    check(publog.read_text().splitlines()[6:] == ['p25-gateway/command TalkGroup 10', 'ysf-gateway/command LinkYSF 00001'],
+          'parrot links sent by name')
     code, html = fetch('/logout', {'csrf': csrf})
     code, html = fetch('/config')
     check('type="password"' in html, 'sign out ends session')

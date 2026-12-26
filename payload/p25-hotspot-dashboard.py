@@ -531,7 +531,7 @@ class Sessions:
 FORM_FIELDS = ('callsign', 'radio_id', 'duplex', 'rx', 'tx', 'nac', 'modem', 'baud', 'oled', 'enabled',
                'p25_enabled', 'tg', 'tg_name', 'reflector_host', 'reflector_port', 'radio_ids',
                'ysf_enabled', 'ysf_startup', 'ysf_revert', 'ysf_tx_level', 'p25_any_id', 'ysf_self_only',
-               *hotspotconf.MODEM_FIELDS)
+               'parrot', *hotspotconf.MODEM_FIELDS)
 
 _catalogs = {}
 
@@ -568,6 +568,15 @@ def ysf_catalog():
     return []
 
 
+def link_rooms(settings):
+    """Rooms the link manager offers: the YSF list, with the local parrot room on top."""
+    rooms = ysf_catalog()
+    if settings.get('parrot', True):
+        rooms = [(hotspotconf.YSF_PARROT_ID, 'ZZ Parrot', 'Local echo test')] + [
+            room for room in rooms if room[0] != hotspotconf.YSF_PARROT_ID]
+    return rooms
+
+
 def ysf_rooms():
     """(name, label) pairs for the settings page's startup room list."""
     return [(name, f'{ident} · {desc}') for ident, name, desc in ysf_catalog()]
@@ -586,6 +595,8 @@ def p25_names(settings):
             names[int(settings['tg'])] = settings['tg_name']
     except (KeyError, ValueError):
         pass
+    if settings.get('parrot', True):
+        names[hotspotconf.PARROT_TG] = 'Parrot (local echo test)'
     return names
 
 
@@ -598,7 +609,7 @@ def resolve_target(mode, text, settings):
             return str(int(text))
         matches = [tg for tg, name in names.items() if name.lower().split(' (')[0] == text.lower()]
         return str(matches[0]) if len(matches) == 1 else None
-    for ident, name, _ in ysf_catalog():
+    for ident, name, _ in link_rooms(settings):
         if text == ident or text.upper() == name.upper():
             return ident
     return None
@@ -626,7 +637,7 @@ def link_manager(data, session, settings, message=''):
                  f'<small>TG {esc(settings["tg"])} stays linked. Another talkgroup drops after 2 minutes without traffic.</small></form>')
     if data.get('ysf'):
         options = ''.join(f'<option value="{esc(ident)}">{esc(name)} · {esc(desc)}</option>'
-                          for ident, name, desc in ysf_catalog())
+                          for ident, name, desc in link_rooms(settings))
         rows += (f'<form method="post" action="/link" class="linkrow">{csrf}<input type="hidden" name="mode" value="ysf">'
                  '<span class="mode">YSF</span>'
                  '<input name="target" list="ysf-list" placeholder="Search room name or number" autocomplete="off" required>'
@@ -760,6 +771,11 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             + f'<datalist id="ysf-rooms">{rooms}</datalist>'
             + text('ysf_revert', 'Return to startup room after (minutes)',
                    'After you pick another room with Wires-X; 0 stays in the chosen room', inputmode='numeric')
+            + '</section>'
+            '<section class="panel"><h2>Parrot</h2>'
+            + check('parrot', 'Local parrot (echo test)',
+                    f'Talk on P25 TG {hotspotconf.PARROT_TG} or link YSF to room ZZ Parrot ({hotspotconf.YSF_PARROT_ID}); '
+                    'the hotspot plays your transmission back to you')
             + '</section>'
             '<section class="panel"><h2>Modem</h2>'
             + select('modem', 'USB serial port', list(ports))
@@ -1151,7 +1167,7 @@ def main():
                     return f"!{label}: pick a {'talkgroup' if mode == 'p25' else 'room'} from the list."
                 text = f'TalkGroup {target}' if mode == 'p25' else f'LinkYSF {target}'
                 name = (p25_names(settings).get(int(target), '') if mode == 'p25'
-                        else next((n for i, n, _ in ysf_catalog() if i == target), ''))
+                        else next((n for i, n, _ in link_rooms(settings) if i == target), ''))
                 what = f'TG {target}' if mode == 'p25' else target
                 done = (f"{label}: link request sent for {what}{' · ' + name if name else ''}. "
                         f"Connection details above shows the link once the gateway confirms.")

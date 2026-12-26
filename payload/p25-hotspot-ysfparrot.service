@@ -1,0 +1,23 @@
+[Unit]
+Description=YSF parrot (local echo test) for the hotspot
+ConditionPathExists=/etc/p25-hotspot/enabled
+After=network.target
+Before=ysfgateway.service
+
+[Service]
+ExecStart=/usr/bin/YSFParrot 42012
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Echo only for the gateways on this machine, not the LAN.
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

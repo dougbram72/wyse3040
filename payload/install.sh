@@ -32,7 +32,8 @@ for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-
     chmod 0755 "$target/usr/local/sbin/$tool"
 done
 cp "$media/p25-hotspot-apply.path" "$media/p25-hotspot-apply.service" \
-    "$media/p25-hotspot-hosts-update.service" "$media/p25-hotspot-hosts-update.timer" "$target/etc/systemd/system/"
+    "$media/p25-hotspot-hosts-update.service" "$media/p25-hotspot-hosts-update.timer" \
+    "$media/p25-hotspot-p25parrot.service" "$media/p25-hotspot-ysfparrot.service" "$target/etc/systemd/system/"
 cp "$media/p25-hotspot.sysusers" "$target/etc/sysusers.d/p25-hotspot.conf"
 cp "$media/p25-hotspot.tmpfiles" "$target/etc/tmpfiles.d/p25-hotspot.conf"
 cp "$media/p25-oled.py" "$target/usr/local/lib/p25-oled/p25-oled.py"
