@@ -91,6 +91,34 @@ alerts** section (counties, alert types, voice, Pushover, and a test button).
 Nothing is announced until you enter your counties there. The hotspot's own
 settings are unchanged. `sh SkywarnDV-main/uninstall.sh` removes it again.
 
+## YSF RF link with a DM-32UV (optional, experimental)
+
+`ysf-link/setup-ysf-link.sh` is separate from the hotspot and is not in the image.
+It turns a Debian 13 machine, such as one already running a YSF reflector, into an RF
+link: MMDVM-Host drives a Baofeng DM-32UV over its programming cable, and YSFGateway
+connects it to the reflector. The radio needs firmware with a YSF hotspot mode, such as
+[BourneAgainRadioFoundry](https://github.com/zyphost/BourneAgainRadioFoundry).
+Don't run it on a hotspot built from this repository; it refuses to.
+
+As root, with the frequencies in Hz:
+
+```
+bash setup-ysf-link.sh --name "US-My Room" --id 12345 CALLSIGN RX_HZ TX_HZ
+systemctl start mmdvmhost      # starts the link; it can now transmit
+systemctl stop mmdvmhost       # stops it
+```
+
+RX is what the radio listens to (a repeater's output) and TX is what it sends on (the
+repeater's input). Use the same frequency for both to test on simplex first, at the
+radio's lowest power. The reflector is expected at 127.0.0.1:42000; `--reflector` and
+`--port` change that. Nothing starts at boot until you run `systemctl enable mmdvmhost`.
+Automatic CW ID is off, so arrange identification, and get the repeater owner's
+permission before linking.
+
+If the reflector is unreachable for more than two minutes, or someone sends a Wires-X
+disconnect, the link stays down until you run `systemctl restart ysfgateway`. The pinned
+YSFGateway never reads its own `Reconnect` setting.
+
 ## Build the ISO
 
 Needs Python 3.10+ and xorriso, on Linux or in Docker:
@@ -128,6 +156,7 @@ netinst image you already have.
 | `payload/upgrade-hotspot.sh` | Upgrades an installed hotspot in place; the updater runs it from a downloaded release (or copy `payload/` over and run it as root) |
 | `payload/hotspotupdate.py`, `payload/p25-hotspot-update` | Software updates from GitHub releases (settings page and shell) |
 | `payload/README-OLED.txt` | On-device notes: OLED, YSF, link manager, logs |
+| `ysf-link/setup-ysf-link.sh` | Standalone DM-32UV YSF RF link; not part of the hotspot image |
 | `build/build-iso.py` | Builds the installer ISO |
 | `test_config.py` | Offline tests: `python test_config.py payload <font.ttf> <scratch dir>` |
 
