@@ -9,7 +9,8 @@ Debian 13, MMDVM-Host, P25Gateway and YSFGateway.
 - Password-protected settings page: callsign, ID, frequency, NAC, modes,
   startup talkgroup and room, modem levels.
 - Optional SSD1306 OLED status display (needs OLED-capable modem firmware).
-- Daily download of the Pi-Star P25 and YSF reflector lists.
+- Daily download of the Pi-Star P25 and YSF reflector lists. While you are linked to a
+  reflector whose owner registered a public dashboard page, the dashboard links to it.
 - Services run as unprivileged users; a small root helper applies settings.
 - Optional NWS weather alerts on the air with SkywarnDV, installed separately
   (see *Weather alerts* below).

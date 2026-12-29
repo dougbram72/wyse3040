@@ -475,6 +475,50 @@ entries = upd.p25_entries({'reflectors': [
     {'designator': 70000, 'ipv4': '1.2.3.4', 'port': 41000}, {'designator': 5, 'ipv4': 'bad host;rm', 'port': 41000},
     {'designator': 6, 'ipv4': '1.2.3.4', 'port': 'x'}, 'junk']})
 check(entries == [(14, 'p25.xreflector.es', 41004, '', 'ES'), (10100, '85.119.83.102', 41000, 'World Wide', 'GB')], f'P25 list parsing {entries}')
+# Reflector dashboard pages
+bad_pages = ('javascript:alert(1)', 'http://192.168.1.5/', 'http://127.0.0.1:8080', 'https://a:b@x.example/', 'http://x.example/"><b>', 'http://localhost/', 'http://box.lan/', '', None, 5)
+check(not any(upd.public_page(u) for u in bad_pages) and all(upd.public_page(u) == u for u in (
+    'https://x.example', 'http://8.8.8.8:8080', 'https://x.example/dash/index.php?a=1#top')), 'only plausible public pages kept')
+check(not any(upd.public_page(u) for u in ('http://127.1/', 'http://2130706433/', 'http://0x7f.1/', 'http://10.1/', 'http://127.0.0.1./',
+                                           'http://0177.0.0.1/', 'http://x.0x7f/')), 'short, hex and octal forms of private addresses refused')
+src = root / 'src'; src.mkdir()
+state = root / 'liststate'; state.mkdir()
+(src / 'p25.json').write_text(json.dumps({'reflectors': [
+    {'designator': 200 + i, 'name': f'TG{i}', 'ipv4': '8.8.8.8', 'port': 41000, 'country': 'US', 'url': 'https://p25.example/' if i == 0 else None} for i in range(60)]
+    + [{'designator': 200, 'name': 'Other', 'ipv4': '9.9.9.9', 'port': 41000, 'url': 'https://other.example/'},
+       {'designator': 201, 'name': 'Later', 'ipv4': '9.9.9.9', 'port': 41000, 'url': 'https://later.example/'},
+       {'designator': 999, 'name': 'Bad', 'ipv4': 'bad host', 'port': 41000, 'url': 'https://bad.example/'}]}))
+(src / 'ysf.txt').write_text(''.join(f'{30000 + i};US-Room{i};Test;8.8.8.8;42000;000;\n' for i in range(120)))
+(src / 'ysf.json').write_text(json.dumps({'reflectors': [
+    {'designator': str(30000 + i), 'name': f'Room{i}', 'port': 42000, 'url': 'http://ysf.example/' if i == 7 else 'javascript:x'} for i in range(120)]
+    + [{'designator': '30008', 'name': 'A', 'port': 42000, 'url': 'http://a.example/'}, {'designator': '30008', 'name': 'B', 'port': 42000, 'url': 'http://b.example/'}]}))
+(src / 'nulls.json').write_text(json.dumps({'reflectors': [None] * 200}))
+(src / 'number.json').write_text('{"reflectors": 5}')
+(src / 'shapeless.json').write_text(json.dumps({'reflectors': [{'id': i} for i in range(200)]}))
+
+
+def run_update(links='ysf.json'):
+    args = ['--source', (src / 'ysf.txt').as_uri(), '--p25-source', (src / 'p25.json').as_uri(), '--ysf-links-source', (src / links).as_uri(),
+            '--seed', str(root / 'none'), '--state', str(state)]
+    return subprocess.run([sys.executable, str(PAYLOAD / 'p25-hotspot-hosts-update'), *args], capture_output=True, text=True).returncode
+
+
+want = {'p25': {'200': 'https://p25.example/'}, 'ysf': {'30007': 'http://ysf.example/'}}
+check(run_update() == 0 and json.loads((state / 'DashboardLinks.json').read_text()) == want, 'list update saves the pages of the reflectors actually used')
+check(run_update('missing.json') == 0 and json.loads((state / 'DashboardLinks.json').read_text()) == want, 'failed page download keeps the lists and old pages')
+check(all(run_update(n) == 0 and json.loads((state / 'DashboardLinks.json').read_text()) == want for n in ('nulls.json', 'number.json', 'shapeless.json')),
+      'malformed page list does not wipe the saved pages')
+dash.PAGE_LINKS, dash.P25_NAMES, dash.YSF_HOSTS = state / 'DashboardLinks.json', state / 'P25Names.json', (state / 'YSFHosts.json',)
+rp, plain = dash.reflector_page, {'tg': '1', 'parrot': True}
+check(rp('YSF', 'US-ROOM7      ', plain) == 'http://ysf.example/' and rp('YSF', 'US-ROOM8', plain) == '' and rp('YSF', None, plain) == ''
+      and rp('P25', 200, plain) == 'https://p25.example/' and rp('P25', 201, plain) == '', 'page found by room name and talkgroup')
+own = {'tg': '200', 'reflector_host': '192.0.2.9', 'tg_name': 'Mine'}
+check(rp('P25', 200, own) == '' and rp('P25', 200, dict(own, tg_name='tg0')) == 'https://p25.example/',
+      'private reflector reusing a listed number gets no link unless the name matches')
+idle = dash.on_air(dict(data, p25_tg=200, pages={'p25': 'https://p25.example/?a=1&b="', 'ysf': ''}), None)
+check(idle.count('Reflector dashboard') == 1 and 'target="_blank" rel="noopener noreferrer"' in idle and '?a=1&amp;b=&quot;"' in idle, 'dashboard link opens in a new tab, escaped')
+call = {'mode': 'YSF', 'direction': 'Network', 'station': 'N0CALL', 'id': 'DG-ID 0', 'tg': 'US-ROOM7', 'seen': 0, 'started': ''}
+check('href="http://ysf.example/"' in dash.on_air(dict(data, pages={'active': 'http://ysf.example/'}), call), 'link shown during a call')
 try:
     import PIL  # noqa: F401
     loader = importlib.machinery.SourceFileLoader('oled', str(PAYLOAD / 'p25-oled.py'))

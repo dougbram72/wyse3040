@@ -10,10 +10,14 @@ P25: Pi-Star's P25Hosts.json, written as P25Gateway's plain host file
 link manager. The hotspot's own startup talkgroup lives in HostsFile1, which
 P25Gateway searches first, so a LAN reflector address always wins.
 
+Dashboard pages: the public web pages reflector owners registered, taken from the
+same P25 list and from Pi-Star's YSFHosts.json, written as DashboardLinks.json.
+
 Runs unprivileged from p25-hotspot-hosts-update.service. A bad download
 leaves that list untouched.
 """
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -21,9 +25,11 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SOURCE = 'https://www.pistar.uk/downloads/YSF_Hosts.txt'
 P25_SOURCE = 'https://www.pistar.uk/downloads/P25Hosts.json'
+YSF_LINKS_SOURCE = 'https://www.pistar.uk/downloads/YSFHosts.json'
 SEED = Path('/etc/p25-hotspot/YSFHosts.json')
 STATE = Path('/var/lib/p25-hotspot-hosts')
 MAX_BYTES = 4 * 1024 * 1024
@@ -31,6 +37,7 @@ MIN_ROOMS = 100
 MIN_P25 = 50
 
 HOST = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|[0-9A-Fa-f:]{2,39}', re.ASCII)
+WEB = re.compile(r"https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:[/?#][A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?", re.ASCII | re.I)
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 #()./:_+-]{0,15}', re.ASCII)
 
 
@@ -78,21 +85,75 @@ def seed_rooms(path):
         return []
 
 
-def p25_entries(data):
-    """(talkgroup, host, port, name) tuples from Pi-Star's P25Hosts.json."""
+def p25_records(data):
+    """{talkgroup: (host, item)}: the first usable record of each talkgroup in P25Hosts.json."""
     found = {}
     for item in data.get('reflectors', []) if isinstance(data, dict) else []:
         if not isinstance(item, dict):
             continue
         tg, port = item.get('designator'), item.get('port')
         host = item.get('ipv4') or item.get('dns') or ''
-        if not (isinstance(tg, int) and 1 <= tg <= 65535 and isinstance(port, int) and 1 <= port <= 65535
+        if (isinstance(tg, int) and 1 <= tg <= 65535 and isinstance(port, int) and 1 <= port <= 65535
                 and isinstance(host, str) and HOST.fullmatch(host) and ':' not in host):
-            continue
+            found.setdefault(tg, (host, item))
+    return found
+
+
+def p25_entries(data):
+    """(talkgroup, host, port, name, country) tuples from Pi-Star's P25Hosts.json."""
+    entries = []
+    for tg, (host, item) in sorted(p25_records(data).items()):
         name = re.sub(r'[^ -~]', '', str(item.get('name') or '')).strip()[:40]
         country = re.sub(r'[^A-Za-z]', '', str(item.get('country') or ''))[:2].upper()
-        found.setdefault(tg, (tg, host, port, name, country))
-    return sorted(found.values())
+        entries.append((tg, host, item['port'], name, country))
+    return entries
+
+
+def public_page(url):
+    """The address if it is a plausible public web page, else ''."""
+    url = url.strip() if isinstance(url, str) else ''
+    if len(url) > 200 or not WEB.fullmatch(url):
+        return ''
+    host = urlsplit(url).hostname or ''
+    try:
+        return url if ipaddress.ip_address(host).is_global else ''
+    except ValueError:
+        pass
+    # Browsers read names ending in a number (127.1, 0x7f.1) as addresses, so ask for a real domain.
+    name, _, last = host.lower().rstrip('.').rpartition('.')
+    if not name or not re.fullmatch(r'[a-z]{2,63}|xn--[a-z0-9-]{1,59}', last) or last in ('local', 'lan', 'home', 'internal', 'localhost'):
+        return ''
+    return url
+
+
+def p25_links(data):
+    """{talkgroup: web page}, from the same records the gateway's host list uses."""
+    pages = {str(tg): public_page(item.get('url')) for tg, (_, item) in p25_records(data).items()}
+    return {tg: url for tg, url in pages.items() if url}
+
+
+def ysf_links(data):
+    """({designator: web page}, usable rooms seen). Rooms listed twice with different pages get none."""
+    pages = {}
+    rooms = data.get('reflectors') if isinstance(data, dict) else None
+    for item in rooms if isinstance(rooms, list) else []:
+        if (isinstance(item, dict) and re.fullmatch(r'[0-9]{5}', str(item.get('designator')), re.ASCII)
+                and item.get('name') and isinstance(item.get('port'), int)):
+            pages.setdefault(str(item['designator']), set()).add(public_page(item.get('url')))
+    return {ident: min(urls) for ident, urls in pages.items() if len(urls) == 1 and min(urls)}, len(pages)
+
+
+def write_links(state, mode, links):
+    """Replace one mode's pages in DashboardLinks.json and keep the other's."""
+    path = state / 'DashboardLinks.json'
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        saved = saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError):
+        saved = {}
+    saved[mode] = links
+    write_text(path, json.dumps(saved))
+    print(f'Wrote {len(links)} {mode.upper()} dashboard pages')
 
 
 def write_text(path, text):
@@ -138,9 +199,24 @@ def update_ysf(args):
     return True
 
 
+def update_ysf_links(args):
+    """Optional extra: without it the rooms still work, so a failure is only reported."""
+    try:
+        data = json.loads(download(args.ysf_links_source))
+    except (OSError, ValueError) as error:
+        print(f'YSF dashboard pages not downloaded, keeping the current ones: {error}', file=sys.stderr)
+        return
+    links, usable = ysf_links(data)
+    if usable < MIN_ROOMS:
+        print(f'Only {usable} usable rooms in the YSF page list, keeping the current pages', file=sys.stderr)
+        return
+    write_links(args.state, 'ysf', links)
+
+
 def update_p25(args):
     try:
-        entries = p25_entries(json.loads(download(args.p25_source)))
+        data = json.loads(download(args.p25_source))
+        entries = p25_entries(data)
     except (OSError, ValueError) as error:
         print(f'P25 download failed, keeping the current list: {error}', file=sys.stderr)
         return False
@@ -152,6 +228,7 @@ def update_p25(args):
     names = [{'designator': tg, 'name': name, 'country': country} for tg, _, _, name, country in entries]
     write_text(args.state / 'P25Names.json', json.dumps({'reflectors': names}))
     print(f'Wrote {len(entries)} P25 reflectors')
+    write_links(args.state, 'p25', p25_links(data))
     return True
 
 
@@ -159,11 +236,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--source', default=SOURCE)
     parser.add_argument('--p25-source', default=P25_SOURCE)
+    parser.add_argument('--ysf-links-source', default=YSF_LINKS_SOURCE)
     parser.add_argument('--seed', type=Path, default=SEED)
     parser.add_argument('--state', type=Path, default=STATE)
     args = parser.parse_args()
     ysf_ok = update_ysf(args)
     p25_ok = update_p25(args)
+    update_ysf_links(args)
     return 0 if ysf_ok and p25_ok else 1
 
 

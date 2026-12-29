@@ -51,6 +51,7 @@ COMMAND_TOPICS = {'p25': 'p25-gateway/command', 'ysf': 'ysf-gateway/command'}
 HOSTS_DIR = Path(os.environ.get('P25_HOTSPOT_HOSTS', '/var/lib/p25-hotspot-hosts'))
 YSF_HOSTS = (HOSTS_DIR / 'YSFHosts.json', hotspotconf.CONFIG / 'YSFHosts.json')
 P25_NAMES = HOSTS_DIR / 'P25Names.json'
+PAGE_LINKS = HOSTS_DIR / 'DashboardLinks.json'
 HISTORY = 50
 NODES_SECONDS = 15
 NODES_STALE = 90
@@ -373,6 +374,10 @@ class Dashboard:
                      'disk_used': disk.used, 'disk_total': disk.total, 'uptime': uptime,
                      'nodes': ConnectedNodes.status(settings.get('nodes_url')),
                      'weather': weather_status()})
+        data['pages'] = {'p25': reflector_page('P25', data['p25_tg'], settings),
+                         'ysf': reflector_page('YSF', data['ysf_room'], settings),
+                         'active': reflector_page(active.get('mode', 'P25'), active.get('tg'), settings)
+                         if active and (active.get('group') or active.get('mode') == 'YSF') else ''}
         return data
 
 
@@ -472,8 +477,11 @@ def service_row(name, value):
     return f'<div class="service"><span>{esc(name)}</span>{value}</div>'
 
 
-def step(label, value, detail=''):
-    return f'<div class="step"><small>{esc(label)}</small><strong>{esc(value)}</strong><small>{esc(detail)}</small></div>'
+def step(label, value, detail='', page=''):
+    link = (f'<a href="{esc(page)}" target="_blank" rel="noopener noreferrer">Reflector dashboard'
+            '<span aria-hidden="true"> ↗</span><span class="hidden"> (opens in a new tab)</span></a>') if page else ''
+    detail = '' if link and not detail else f'<small>{esc(detail)}</small>'
+    return f'<div class="step"><small>{esc(label)}</small><strong>{esc(value)}</strong>{detail}{link}</div>'
 
 
 def destination(call):
@@ -524,13 +532,14 @@ def lcd(data, active):
 
 def on_air(data, active):
     """The current call as a route from caller to destination, or what the hotspot is linked to."""
+    pages = data.get('pages') or {}
     if not active:
         steps = ''
         if data.get('p25', True):
             tg = data.get('p25_tg')
-            steps += step('P25 linked', f'TG {tg}' if tg else 'Not linked', data.get('p25_tg_name') or '')
+            steps += step('P25 linked', f'TG {tg}' if tg else 'Not linked', data.get('p25_tg_name') or '', pages.get('p25'))
         if data.get('ysf'):
-            steps += step('YSF room', data.get('ysf_room') or 'Not linked')
+            steps += step('YSF room', data.get('ysf_room') or 'Not linked', page=pages.get('ysf'))
         state = 'Idle, listening' if data.get('enabled', True) else 'RF is off'
         return (f'<section class="panel air"><div class="head"><h2>On Air</h2><span>{state}</span></div>'
                 f'<div class="steps">{steps}</div></section>')
@@ -538,7 +547,7 @@ def on_air(data, active):
     ident = active.get('id')
     caller = step('Caller', active['station'], (f'ID {ident}' if mode == 'P25' else str(ident)) if ident else '')
     group = 'YSF room' if mode == 'YSF' else ('Talkgroup' if active.get('group') else 'Private call')
-    target = step(group, destination(active))
+    target = step(group, destination(active), page=pages.get('active'))
     hotspot = step('This hotspot', mode, data['hostname'])
     if active['direction'] == 'RF':
         state = 'Receiving RF'
@@ -639,7 +648,7 @@ main{max-width:1240px;margin:auto;padding:18px 20px 28px}.dash{display:grid;grid
 .freq{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px}.freq b{font:900 clamp(56px,18vw,92px)/1 var(--lcd);letter-spacing:-.02em;white-space:nowrap}.freq span{font:900 26px/1 var(--lcd)}.freq.long b{font-size:clamp(42px,13vw,84px)}.freq.pair{gap:14px 36px}.freq.pair>div{display:flex;align-items:baseline;gap:12px}.freq.pair b{font-size:clamp(38px,11.5vw,58px)}
 .dot{display:inline-block;width:.15em;height:.15em;margin:0 .13em 0 .11em;background:currentColor;overflow:hidden;font-style:normal;text-indent:1em}
 .gauges{display:flex;flex-wrap:wrap;gap:14px 26px;border-top:1px solid #5c3f14;padding-top:14px;font:14px var(--mono)}.gauge{flex:1 1 130px;min-width:0}.gauge>div:first-child{display:flex;justify-content:space-between}.gauge span,.gauge small{color:var(--amber2)}.gauge strong{font-weight:400}.gauge.temp strong,.gauge.temp span{display:block;line-height:1.5}.meter{height:5px;background:#46300f;margin:6px 0 4px}.meter i{display:block;height:5px;background:var(--amber)}
-.head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.head span{font-size:14px;color:var(--sub)}.live .head span{color:var(--amber);font-weight:700}.steps{display:flex;flex-wrap:wrap;gap:14px}.step{flex:1 1 150px;min-width:0;border-top:3px solid var(--edge);padding-top:12px;overflow-wrap:anywhere}.live .step{border-color:var(--amber)}.step small{display:block;min-height:1.45em}.step strong{display:block;font-size:20px;line-height:1.3}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.head span{font-size:14px;color:var(--sub)}.live .head span{color:var(--amber);font-weight:700}.steps{display:flex;flex-wrap:wrap;gap:14px}.step{flex:1 1 150px;min-width:0;border-top:3px solid var(--edge);padding-top:12px;overflow-wrap:anywhere}.live .step{border-color:var(--amber)}.step small{display:block;min-height:1.45em}.step a{display:inline-block;font-size:13px;padding:4px 0}.step strong{display:block;font-size:20px;line-height:1.3}
 .table{overflow:auto;max-height:520px}table{width:100%;min-width:640px;border-collapse:separate;border-spacing:0;text-align:left;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}thead th{position:sticky;top:0;background:var(--panel);color:var(--sub);font-size:13px;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--edge)}tbody th,tbody td{padding:9px 10px;border-bottom:1px solid #2b2f35}tbody tr:last-child>*{border-bottom:0}td small,th small{display:block;font-weight:400}.empty{color:var(--sub)}
 .mode{font-weight:700}.mode.p25{color:var(--blue)}.mode.ysf{color:var(--amber)}
 .service{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #2b2f35;font-size:14px}.service:last-child{border:0;padding-bottom:0}.service strong{text-align:right;overflow-wrap:anywhere;min-width:0}.service>span:first-child{flex:none;max-width:60%}.status{font-weight:700;text-transform:capitalize}.good{color:var(--good)}.muted{color:var(--sub)}.failed{color:var(--bad)}
@@ -792,6 +801,30 @@ def ysf_catalog():
                 continue
         return sorted(((k, n, d) for k, (n, d) in rooms.items()), key=lambda r: r[1])
     return []
+
+
+def reflector_page(mode, target, settings):
+    """The public dashboard page registered for a talkgroup or YSF room name, or ''."""
+    data = cached_json(PAGE_LINKS)
+    links = data.get(mode.lower()) if isinstance(data, dict) else None
+    if not target or not isinstance(links, dict):
+        return ''
+    if mode == 'YSF':
+        name = str(target).strip().upper()
+        found = {links.get(ident) for ident, room, _ in ysf_catalog() if room.upper()[:16].strip() == name[:16].strip()}
+        url = found.pop() if len(found) == 1 else ''  # Rooms sharing a name cannot be told apart.
+    else:
+        if settings.get('parrot', True) and str(target) == str(hotspotconf.PARROT_TG):
+            return ''
+        if settings.get('reflector_host') and str(target) == str(settings.get('tg')):
+            # A private reflector may reuse a listed talkgroup number, so its name must match too.
+            listed = cached_json(P25_NAMES)
+            names = {str(r.get('designator')): str(r.get('name') or '') for r in
+                     (listed.get('reflectors', []) if isinstance(listed, dict) else []) if isinstance(r, dict)}
+            if names.get(str(target), '').casefold() != str(settings.get('tg_name') or '').casefold() or not settings.get('tg_name'):
+                return ''
+        url = links.get(str(target))
+    return url if isinstance(url, str) and url.lower().startswith(('http://', 'https://')) else ''
 
 
 def link_rooms(settings):
