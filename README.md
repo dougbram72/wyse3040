@@ -158,6 +158,7 @@ netinst image you already have.
 | `payload/` | Everything installed on the hotspot: scripts, systemd units, templates |
 | `payload/preseed.cfg`, `payload/install.sh` | Run by the Debian installer |
 | `payload/upgrade-hotspot.sh` | Upgrades an installed hotspot in place; the updater runs it from a downloaded release (or copy `payload/` over and run it as root) |
+| `payload/Doto-subset.woff`, `payload/Doto-OFL.txt` | Dot-matrix font for the dashboard display ([Doto](https://github.com/oliverlalan/Doto), SIL Open Font License 1.1), cut down to basic Latin |
 | `payload/hotspotupdate.py`, `payload/p25-hotspot-update` | Software updates from GitHub releases (settings page and shell) |
 | `payload/README-OLED.txt` | On-device notes: OLED, YSF, link manager, logs |
 | `ysf-link/setup-ysf-link.sh` | Standalone DM-32UV YSF RF link; not part of the hotspot image |

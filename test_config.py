@@ -219,6 +219,10 @@ try:
     check(code == 403 and 'Incorrect' in html, 'wrong password refused')
     code, html = fetch('/config?next=/')
     check('name="next" value="/"' in html, 'sign-in remembers dashboard')
+    code, html = fetch('/config?next=updates')
+    check('name="next" value="/config#updates"' in html, 'sign-in remembers the updates panel')
+    code, html = fetch('/config?next=https://example.com/')
+    check('name="next" value="/config"' in html, 'sign-in ignores unknown return targets')
     code, html = fetch('/login', {'password': 'correct horse'})
     check(code == 200 and 'name="callsign"' in html and 'value="N0CALL"' in html, 'sign-in shows settings form')
     check('name="ysf_enabled"' in html and '<option value="US-JSS-PARROT">27772 · Audio Testing</option>' in html
@@ -250,11 +254,14 @@ try:
     code, body = fetch('/config/result?id=' + rid.group(1))
     check(json.loads(body)['ok'] and hc.load()['ysf_enabled'], 'YSF turned on through web flow')
     code, html = fetch('/')
-    check('P25 + YSF hotspot' in html and 'YSF Gateway' in html and 'YSF startup room' in html, 'dashboard shows both modes')
+    check('P25 + YSF' in html and 'YSF Gateway' in html and 'YSF startup room' in html, 'dashboard shows both modes')
     code, html = fetch('/')
     check('action="/link"' in html and '<option value="10100">World Wide (GB)</option>' in html
           and '<option value="40046">My Reflector</option>' in html and '<option value="27772">US-JSS-PARROT · Audio Testing</option>' in html,
           'signed-in dashboard shows link manager with both lists (local TG name wins)')
+    with opener.open(base + '/doto.woff', timeout=10) as resp:
+        check(resp.headers['Content-Type'] == 'font/woff' and resp.read(4) == b'wOFF', 'display font served locally')
+    check('id="live-side"' in html and 'action="/logout"' in html and 'https://' not in html, 'dashboard has sign-out and needs no outside files')
     check('id="live-top"' in html and 'id="live-bottom"' in html and html.index('id="links"') > html.index('id="live-top"'),
           'link manager sits outside the refreshed regions')
     code, html = fetch('/link', {'csrf': csrf, 'mode': 'p25', 'target': '10100', 'action': 'link'})
@@ -322,7 +329,7 @@ if (sky_src / 'skywarndv' / 'settings.py').is_file():
                 code, html = fetch('/'); break
             except OSError:
                 time.sleep(0.2)
-        check('Weather alerts' in html and 'Tornado Warning' in html and 'alert sev4' in html
+        check('Weather Alerts' in html and 'Tornado Warning' in html and 'alert sev4' in html
               and 'not announced' in html and 'On the air (P25): Alerts' in html, 'dashboard shows SkywarnDV alerts')
         code, html = fetch('/status')
         check('Tornado Warning' in html, 'alerts are in the refreshed region')
@@ -386,7 +393,11 @@ d.event('host/json', json.dumps({'P25': {'action': 'start', 'source': 'network',
 d.event('host/json', json.dumps({'P25': {'action': 'end', 'duration': 2.0, 'loss': 0}}).encode())
 data = d.snapshot()
 page = dash.render(data)
-check('<td>YSF</td>' in page and 'US-JSS-PARROT' in page and 'TG 40046' in page, 'history renders both modes')
+check('Idle, listening' in dash.render(dict(data, enabled=True)) and 'RF is off' not in dash.render(dict(data, enabled=True)),
+      'idle hotspot shown as listening')
+check('RF is off' in dash.render(dict(data, enabled=False)) and 'Idle, listening' not in dash.render(dict(data, enabled=False)),
+      'RF off is not shown as listening')
+check('<b class="mode ysf">YSF</b>' in page and 'US-JSS-PARROT' in page and 'TG 40046' in page, 'history renders both modes')
 d.event('ysf-gateway/json', json.dumps({'link': {'action': 'unlinked', 'reason': 'x'}}).encode())
 check(d.ysf_room is None, 'unlink clears room')
 d.event('p25-gateway/json', json.dumps({'link': {'action': 'linking', 'reason': 'remote', 'talkgroup': 10100}}).encode())
@@ -565,6 +576,7 @@ try:
               and '<script>updates' not in html, 'check shows the release, notes escaped')
         code, html = fetch('/config/update', {'csrf': csrf, 'action': 'install'})
         queued = json.loads((req / 'request.json').read_text())
+        check("<a href='/config?next=updates#updates'>Settings</a>.\";" in html, 'update progress script quotes its link safely')
         check('Updating' in html and queued['kind'] == 'update' and queued['form'] == {}, f'install queued for the root helper {queued}')
         (req / 'request.json').unlink()
         fetch('/config/update', {'csrf': 'wrong', 'action': 'install'})

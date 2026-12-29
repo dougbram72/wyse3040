@@ -42,6 +42,7 @@ for tool in p25-hotspot-setup p25-hotspot-apply p25-hotspot-webpass p25-hotspot-
     install -m 0755 "$tool" "/usr/local/sbin/$tool"
 done
 install -m 0755 p25-hotspot-dashboard.py /usr/local/lib/p25-hotspot-dashboard/dashboard.py
+install -m 0644 Doto-subset.woff Doto-OFL.txt /usr/local/lib/p25-hotspot-dashboard/
 install -m 0755 p25-oled.py /usr/local/lib/p25-oled/p25-oled.py
 install -m 0644 p25-hotspot-dashboard.service p25-hotspot-apply.path p25-hotspot-apply.service \
     p25-hotspot-hosts-update.service p25-hotspot-hosts-update.timer \

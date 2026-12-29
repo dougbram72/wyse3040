@@ -38,6 +38,8 @@ PASSWORD_FILE = Path(os.environ.get('P25_HOTSPOT_WEBPASS', hotspotconf.CONFIG / 
 REQUESTS = Path(os.environ.get('P25_HOTSPOT_REQUESTS', '/run/p25-hotspot-config'))
 STATUS = Path(os.environ.get('P25_HOTSPOT_STATUS', '/run/p25-hotspot-status'))
 SESSION_SECONDS = 8 * 3600
+# Where sign-in may return to (/config?next=...). Browsers do not send the #part of a link.
+RETURN_TO = {'/': '/', 'updates': '/config#updates', 'weather': '/config#weather'}
 MAX_FORM = 64 * 1024
 SERVICES = ('mmdvmhost', 'p25gateway', 'ysfgateway', 'mosquitto', 'p25-oled')
 YSF_TOPIC = 'ysf-gateway/json'
@@ -48,6 +50,8 @@ HOSTS_DIR = Path(os.environ.get('P25_HOTSPOT_HOSTS', '/var/lib/p25-hotspot-hosts
 YSF_HOSTS = (HOSTS_DIR / 'YSFHosts.json', hotspotconf.CONFIG / 'YSFHosts.json')
 P25_NAMES = HOSTS_DIR / 'P25Names.json'
 HISTORY = 50
+# Dot-matrix display font (Doto, SIL OFL), served locally so the page needs no internet.
+FONT_FILE = Path(__file__).resolve().parent / 'Doto-subset.woff'
 SYSTEM_CGROUP = Path('/sys/fs/cgroup/system.slice')
 # SkywarnDV (NWS weather alerts on the air) is an optional add-on. When it is
 # installed, the dashboard shows its active alerts and the settings page its settings.
@@ -276,6 +280,7 @@ class Dashboard:
         data.update({'services': statuses, 'ip': local_ip(settings['reflector_host']), 'hostname': socket.gethostname(),
                      'tg': settings['tg'],
                      'tg_name': settings.get('tg_name') or p25_names(settings).get(int(settings['tg']), ''),
+                     'enabled': bool(settings.get('enabled')),
                      'p25': bool(settings.get('p25_enabled', True)), 'ysf': bool(settings.get('ysf_enabled')),
                      'p25_tg_name': p25_names(settings).get(data['p25_tg'], '') if data['p25_tg'] else '',
                      'ysf_startup': settings.get('ysf_startup', ''),
@@ -304,17 +309,33 @@ def percent(value):
 
 
 def mhz(value):
+    """Frequency in MHz with at least three decimals, e.g. 438.800 or 444.45625."""
     try:
-        return f'{int(value) / 1e6:.6f}'.rstrip('0').rstrip('.') + ' MHz' if int(value) else '—'
+        whole, _, part = f'{int(value) / 1e6:.6f}'.partition('.')
+        return f'{whole}.{part.rstrip("0").ljust(3, "0")}' if int(value) else '—'
     except (ValueError, TypeError):
         return '—'
 
 
 def call_time(value):
     try:
-        return dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone().strftime('%b %d · %H:%M:%S')
+        return dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone().strftime('%H:%M:%S|%b %d')
     except (ValueError, TypeError, AttributeError):
-        return '—'
+        return '—|'
+
+
+def call_seconds(call):
+    """Seconds since an active call started, or None."""
+    try:
+        started = dt.datetime.fromisoformat(call['started'].replace('Z', '+00:00')).astimezone()
+        return max(0, int(time.time() - started.timestamp()))
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return None
+
+
+def uptime(seconds):
+    days, rest = divmod(int(seconds), 86400)
+    return (f'{days}d ' if days else '') + f'{rest // 3600}h {rest % 3600 // 60}m'
 
 
 def alert_time(value):
@@ -343,7 +364,7 @@ def weather_panel(weather):
                     f'<span>until {esc(alert_time(alert.get("ends")))}</span></div>')
     if not rows:
         rows.append('<p class="hint">No active alerts' + (f' for {esc(", ".join(counties.values()))}.' if counties else
-                    '. No counties are set: add them in <a href="/config#weather">Settings</a>.') + '</p>')
+                    '. No counties are set: add them in <a href="/config?next=weather#weather">Settings</a>.') + '</p>')
     mux = weather.get('mux') or {}
     state = ''
     if mux.get('state') == 'transmitting':
@@ -357,17 +378,26 @@ def weather_panel(weather):
         checked = 'The NWS could not be reached since ' + (time.strftime('%H:%M', time.localtime(api_ok)) if api_ok else 'SkywarnDV started')
     else:
         checked = 'Checked ' + time.strftime('%H:%M:%S', time.localtime(updated))
-    return (f'<section class="panel weather"><h2>Weather alerts</h2>{state}{"".join(rows)}'
-            f'<small class="foot">{esc(checked)} · NWS via SkywarnDV · <a href="/config#weather">Alert settings</a></small></section>')
+    return (f'<section class="panel weather"><h2>Weather Alerts</h2>{state}{"".join(rows)}'
+            f'<small class="foot">{esc(checked)} · NWS via SkywarnDV · <a href="/config?next=weather#weather">Alert settings</a></small></section>')
 
 
 def status(value):
-    return f'<span class="status {"good" if value == "active" else "muted"}">{esc(value or "unknown")}</span>'
+    return f'<span class="status {"good" if value == "active" else "failed" if value == "failed" else "muted"}">{esc(value or "unknown")}</span>'
 
 
-def metric(label, value, detail='', ratio=None):
-    meter = '' if ratio is None else f'<div class="meter"><i style="width:{max(0,min(100,ratio)):.1f}%"></i></div>'
-    return f'<section class="metric"><span>{esc(label)}</span><strong>{esc(value)}</strong>{meter}<small>{esc(detail)}</small></section>'
+def gauge(label, value, detail, ratio=None):
+    width = max(0, min(100, ratio or 0))
+    return (f'<div class="gauge"><div><span>{esc(label)}</span><strong>{esc(value)}</strong></div>'
+            f'<div class="meter"><i style="width:{width:.1f}%"></i></div><small>{esc(detail)}</small></div>')
+
+
+def service_row(name, value):
+    return f'<div class="service"><span>{esc(name)}</span>{value}</div>'
+
+
+def step(label, value, detail=''):
+    return f'<div class="step"><small>{esc(label)}</small><strong>{esc(value)}</strong><small>{esc(detail)}</small></div>'
 
 
 def destination(call):
@@ -377,99 +407,193 @@ def destination(call):
 
 
 def mode_label(data):
-    return ' + '.join(m for m, on in (('P25', data.get('p25', True)), ('YSF', data.get('ysf'))) if on) or 'RF off'
+    return ' + '.join(m for m, on in (('P25', data.get('p25', True)), ('YSF', data.get('ysf'))) if on)
 
 
 def render(data):
-    """Both live regions, as /status returns them for the 3 s refresh."""
-    top, bottom = render_parts(data)
-    return f'<div id="live-top">{top}</div><div id="live-bottom">{bottom}</div>'
+    """The live regions, as /status returns them for the 3 s refresh."""
+    return ''.join(f'<div id="{name}">{part}</div>' for name, part in render_parts(data).items())
+
+
+def lcd(data, active):
+    """The amber radio display: callsign, frequency and system load."""
+    rx, tx = mhz(data['rx']), mhz(data['tx'])
+    sending = bool(active) and active['direction'] != 'RF'
+    receiving = bool(active) and active['direction'] == 'RF'
+
+    def digits(value):
+        # The font's own full stop looks like a plus sign, so it is drawn as a square dot.
+        return esc(value).replace('.', '<i class="dot">.</i>')
+
+    if rx == tx:
+        size = ' long' if len(rx) > 7 else ''
+        freq = f'<div class="freq{size}"><b>{digits(rx)}</b><span>MHz simplex</span></div>'
+    else:
+        freq = (f'<div class="freq pair"><div><span>TX</span><b>{digits(tx)}</b></div>'
+                f'<div><span>RX</span><b>{digits(rx)}</b></div></div>')
+    cpu, temp, total, disk = data['cpu_percent'], data['temperature_c'], data['memory_total'], data['disk_total']
+    ram_pct = 100 * data['memory_used'] / total if total else 0
+    disk_pct = 100 * data['disk_used'] / disk if disk else 0
+    info = ([] if data.get('enabled', True) else ['RF OFF']) + [mode_label(data)] + ([f"NAC {data['nac']}"] if data.get('p25', True) else []) + [f"ID {data['id']}"]
+    return (f'<section class="lcd" aria-label="Radio and system"><div class="lcdtop"><strong class="call">{esc(data["callsign"])}</strong>'
+            f'<span class="info">{esc(" · ".join(info))}</span>'
+            f'<span class="lamps"><span class="lamp{" on" if sending else ""}">TX</span>'
+            f'<span class="lamp{" on" if receiving else ""}">RX</span></span></div>{freq}'
+            '<div class="gauges">' + gauge('CPU', percent(cpu), 'load ' + ' '.join(data['load']), cpu)
+            + gauge('RAM', f'{ram_pct:.0f}%', f"{data['memory_used']/2**20:.0f} / {total/2**20:.0f} MiB", ram_pct)
+            + gauge('DISK', f'{disk_pct:.0f}%', f"{data['disk_used']/2**30:.1f} / {disk/2**30:.1f} GiB", disk_pct)
+            + f'<div class="gauge temp"><strong>{f"{temp:.1f} °C" if temp is not None else "No temperature"}</strong>'
+            f'<span>up {esc(uptime(data["uptime"]))}</span></div></div></section>')
+
+
+def on_air(data, active):
+    """The current call as a route from caller to destination, or what the hotspot is linked to."""
+    if not active:
+        steps = ''
+        if data.get('p25', True):
+            tg = data.get('p25_tg')
+            steps += step('P25 linked', f'TG {tg}' if tg else 'Not linked', data.get('p25_tg_name') or '')
+        if data.get('ysf'):
+            steps += step('YSF room', data.get('ysf_room') or 'Not linked')
+        state = 'Idle, listening' if data.get('enabled', True) else 'RF is off'
+        return (f'<section class="panel air"><div class="head"><h2>On Air</h2><span>{state}</span></div>'
+                f'<div class="steps">{steps}</div></section>')
+    mode = active.get('mode', 'P25')
+    ident = active.get('id')
+    caller = step('Caller', active['station'], (f'ID {ident}' if mode == 'P25' else str(ident)) if ident else '')
+    group = 'YSF room' if mode == 'YSF' else ('Talkgroup' if active.get('group') else 'Private call')
+    target = step(group, destination(active))
+    hotspot = step('This hotspot', mode, data['hostname'])
+    if active['direction'] == 'RF':
+        state = 'Receiving RF'
+        route = caller + step('Received on', mhz(data['rx']) + ' MHz') + hotspot + target
+    else:
+        state = 'Transmitting RF'
+        route = caller + target + hotspot + step('Transmitted on', mhz(data['tx']) + ' MHz')
+    seconds = call_seconds(active)
+    state += '' if seconds is None else f' · {seconds} s'
+    return (f'<section class="panel air live"><div class="head"><h2>On Air</h2><span>{esc(state)}</span></div>'
+            f'<div class="steps">{route}</div></section>')
+
+
+def history_panel(calls):
+    rows = []
+    for call in calls:
+        duration, mode = call.get('duration'), call.get('mode', 'P25')
+        clock, _, day = call_time(call.get('started')).partition('|')
+        lost = '<small>signal lost</small>' if call.get('result') == 'lost' else ''
+        ident = call.get('id') or '—'
+        rows.append(f'<tr><th scope="row">{esc(call.get("station", "—"))}<small>{esc(f"ID {ident}" if mode == "P25" else ident)}</small></th>'
+                    f'<td><b class="mode {"ysf" if mode == "YSF" else "p25"}">{esc(mode)}</b></td><td>{esc(destination(call))}</td>'
+                    f'<td>{esc("Net" if call.get("direction") == "Network" else call.get("direction", "—"))}</td>'
+                    f'<td>{esc(f"{duration:.1f}s" if isinstance(duration, (int, float)) else "—")}{lost}</td>'
+                    f'<td>{esc(percent(call.get("loss")))}</td><td>{esc(percent(call.get("ber")))}</td>'
+                    f'<td>{esc(clock)}<small>{esc(day)}</small></td></tr>')
+    body = ''.join(rows) or '<tr><td colspan="8" class="empty">No calls recorded yet.</td></tr>'
+    heads = ''.join(f'<th scope="col">{h}</th>' for h in ('Callsign', 'Mode', 'Target', 'Source', 'Duration', 'Loss', 'BER', 'Time'))
+    return ('<section class="panel"><h2>Recent Activity</h2><div class="table" tabindex="0" role="region" aria-label="Recent activity">'
+            f'<table><thead><tr>{heads}</tr></thead><tbody>{body}</tbody></table></div></section>')
+
+
+def side_panels(data):
+    services = data['services']
+    p25, ysf = data.get('p25', True), data.get('ysf')
+    units = ([('mmdvmhost', 'MMDVM Host')] + ([('p25gateway', 'P25 Gateway')] if p25 else [])
+             + ([('ysfgateway', 'YSF Gateway')] if ysf else []) + [('mosquitto', 'MQTT broker'), ('p25-oled', 'OLED display')])
+    rows = ''.join(service_row(name, status(services.get(unit))) for unit, name in units)
+    acked = data['oled_ack'] and time.time() - data['oled_ack'] < 30
+    rows += service_row('OLED bridge', f'<span class="status {"good" if acked else "muted"}">{"responding" if acked else "waiting"}</span>')
+    details = []
+    if p25:
+        details += [('P25 startup talkgroup', f"TG {data['tg']}" + (f" · {data['tg_name']}" if data['tg_name'] else '')),
+                    ('P25 reflector', data['reflector'])]
+    if ysf:
+        details.append(('YSF startup room', data.get('ysf_startup') or '—'))
+    details += [('Modem', data['port']), ('OLED acknowledgements', data['oled_messages']), ('Address', f"{data['ip']}:8080")]
+    return (weather_panel(data.get('weather')) + f'<section class="panel"><h2>Services</h2>{rows}</section>'
+            '<section class="panel"><h2>Details</h2>' + ''.join(service_row(k, f'<strong>{esc(v)}</strong>') for k, v in details) + '</section>')
 
 
 def render_parts(data):
     active = data['active']
-    services = data['services']
-    oled_recent = data['oled_ack'] and time.time() - data['oled_ack'] < 30
-    activity = ('Idle' if not active else ('Receiving RF' if active['direction'] == 'RF' else 'Transmitting RF'))
-    listening = []
-    if data.get('p25', True):
-        listening.append(f"P25 TG {data['tg']}")
-    if data.get('ysf'):
-        listening.append(f"YSF {data.get('ysf_room') or 'not linked'}")
-    call_info = ('Listening on ' + ' · '.join(listening) if not active else
-                 f"{active.get('mode', 'P25')} · {active['station']} → {destination(active)}")
-    units = [('mmdvmhost', 'MMDVM Host')]
-    if data.get('p25', True):
-        units.append(('p25gateway', 'P25 Gateway'))
-    if data.get('ysf'):
-        units.append(('ysfgateway', 'YSF Gateway'))
-    units += [('mosquitto', 'MQTT broker'), ('p25-oled', 'OLED display')]
-    service_rows = ''.join(f'<div class="service"><span>{name}</span>{status(services.get(unit))}</div>' for unit, name in units)
-    service_rows += f'<div class="service"><span>OLED bridge</span><span class="status {"good" if oled_recent else "muted"}">{"Responding" if oled_recent else "Waiting"}</span></div>'
-    rows = []
-    for call in data['calls']:
-        duration = call.get('duration')
-        rows.append(f'<tr><td>{esc(call_time(call.get("started")))}</td><td>{esc(call.get("mode", "P25"))}</td><td><strong>{esc(call.get("station", "—"))}</strong><small>{esc(call.get("id", "—"))}</small></td>'
-                    f'<td>{esc(call.get("direction", "—"))}</td><td>{esc(destination(call))}</td>'
-                    f'<td>{esc(f"{duration:.1f}s" if isinstance(duration, (int, float)) else "—")}</td><td>{esc(percent(call.get("ber")))}</td><td>{esc(percent(call.get("loss")))}</td><td>{esc(call.get("result", "—"))}</td></tr>')
-    history = ''.join(rows) or '<tr><td colspan="9" class="empty">No calls recorded since the dashboard started.</td></tr>'
-    cpu, temp, total, disk = data['cpu_percent'], data['temperature_c'], data['memory_total'], data['disk_total']
-    ram_pct = 100 * data['memory_used'] / total if total else 0
-    disk_pct = 100 * data['disk_used'] / disk if disk else 0
-    metrics = ''.join((metric('CPU load', percent(cpu), ' · '.join(data['load']) + ' load average', cpu),
-                       metric('CPU temperature', f'{temp:.1f} °C' if temp is not None else 'Unavailable', 'Onboard sensor'),
-                       metric('Memory', f'{ram_pct:.0f}%', f"{data['memory_used']/2**20:.0f} / {total/2**20:.0f} MiB", ram_pct),
-                       metric('Disk', f'{disk_pct:.0f}%', f"{data['disk_used']/2**30:.1f} / {disk/2**30:.1f} GiB", disk_pct),
-                       metric('Uptime', str(dt.timedelta(seconds=int(data['uptime']))), esc(data['hostname']))))
-    connection = ''
-    if data.get('p25', True):
-        linked = data.get('p25_tg')
-        linked = f"TG {linked}" + (f" · {data.get('p25_tg_name')}" if data.get('p25_tg_name') else '') if linked else 'Not linked'
-        connection += (f'<div class="service"><span>P25 linked</span><strong>{esc(linked)}</strong></div>'
-                       f'<div class="service"><span>P25 static talkgroup</span><strong>{esc(data["tg"])}{" · " + esc(data["tg_name"]) if data["tg_name"] else ""} ({esc(data["reflector"])})</strong></div>')
-    if data.get('ysf'):
-        room = data.get('ysf_room')
-        connection += (f'<div class="service"><span>YSF room</span><strong>{esc(room) if room else "Not linked"}</strong></div>'
-                       f'<div class="service"><span>YSF startup room</span><strong>{esc(data.get("ysf_startup") or "—")}</strong></div>')
-    top = render_top(data, active, activity, call_info, service_rows, connection) + weather_panel(data.get('weather'))
-    return top, render_bottom(metrics, history)
+    live = data['mqtt']
+    return {'live-status': f'<span class="led{" on" if live else ""}"></span>{"Live telemetry" if live else "MQTT disconnected"}',
+            'live-top': lcd(data, active) + on_air(data, active),
+            'live-bottom': history_panel(data['calls']),
+            'live-side': side_panels(data)}
 
 
-def render_top(data, active, activity, call_info, service_rows, connection):
-    return f'''<header><div><p class="eyebrow">{esc(mode_label(data))} hotspot</p><h1>{esc(data['callsign'])} <span class="sub">{esc(data['hostname'])}</span></h1></div>
-<div class="right"><span class="status {"good" if data['mqtt'] else "muted"}">● {"Live telemetry" if data['mqtt'] else "MQTT disconnected"}</span><small>{esc(data['ip'])}:8080 · <a href="/config">Settings</a></small></div></header>
-<section class="hero"><span class="eyebrow">Current activity</span><h2 class="{'onair' if active else ''}">{esc(activity)}</h2><p>{esc(call_info)}</p><div class="freq"><span>RX <strong>{esc(mhz(data['rx']))}</strong></span><span>TX <strong>{esc(mhz(data['tx']))}</strong></span><span>NAC <strong>{esc(data['nac'])}</strong></span></div></section>
-<div class="grid"><section class="panel"><h2>Hotspot services</h2>{service_rows}</section><section class="panel"><h2>Connection details</h2>{connection}<div class="service"><span>Radio ID</span><strong>{esc(data['id'])}</strong></div><div class="service"><span>Modem</span><strong class="break">{esc(data['port'])}</strong></div><div class="service"><span>OLED acknowledgements</span><strong>{data['oled_messages']}</strong></div></section></div>'''
+CSS = '''@font-face{font-family:Doto;src:url(/doto.woff) format("woff");font-weight:900;font-display:swap}
+:root{color-scheme:dark;--bg:#0f1013;--panel:#1b1d21;--line:#32363d;--edge:#59606b;--text:#eceef1;--sub:#a4abb5;--amber:#ffb347;--amber2:#d9933a;--blue:#7db8ff;--good:#6fdca2;--bad:#ff9d8f;--lcd:Doto,ui-monospace,Consolas,monospace;--mono:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif}h1,h2,p{margin:0}a{color:var(--amber)}a:hover{color:#ffd28d}small{font-size:12px;color:var(--sub)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+.nav{background:#17191d;border-bottom:1px solid var(--line)}.nav>div{max-width:1240px;margin:auto;padding:8px 20px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}.brand{font:900 25px/1 var(--lcd);color:var(--amber);white-space:nowrap}
+.nav nav{display:flex;gap:4px}.nav nav a{color:var(--text);text-decoration:none;padding:11px 14px;border-radius:6px}.nav nav a:hover{background:#24272d}.nav nav a[aria-current]{background:#31353c}.nav .right{margin-left:auto;display:flex;align-items:center;gap:16px;font-size:13px}.nav .right a,.nav .right button{color:var(--text)}
+#live-status{display:flex;align-items:center;gap:7px}.led{width:8px;height:8px;border-radius:50%;background:var(--bad)}.led.on{background:#4fd08a}
+main{max-width:1240px;margin:auto;padding:18px 20px 28px}.dash{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}.col,#live-top,#live-side{display:flex;flex-direction:column;gap:16px;min-width:0}#live-bottom{min-width:0}
+.hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px;min-width:0}.panel h2{font-size:17px;margin-bottom:12px}
+.lcd{background:#1c1204;border:7px solid #2b2e34;border-radius:12px;box-shadow:inset 0 0 40px rgba(255,150,30,.14);color:var(--amber);padding:20px 24px;display:flex;flex-direction:column;gap:16px}.lcdtop{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 20px}.call{font:900 30px/1 var(--lcd)}.info{font:14px var(--mono);color:var(--amber2)}
+.lamps{display:flex;gap:8px}.lamp{font:700 14px/1 var(--mono);padding:5px 10px;border:1px solid #9b6a29;border-radius:3px;color:var(--amber2)}.lamp.on{background:var(--amber);border-color:var(--amber);color:#1c1204}
+.freq{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px}.freq b{font:900 clamp(56px,18vw,92px)/1 var(--lcd);letter-spacing:-.02em;white-space:nowrap}.freq span{font:900 26px/1 var(--lcd)}.freq.long b{font-size:clamp(42px,13vw,84px)}.freq.pair{gap:14px 36px}.freq.pair>div{display:flex;align-items:baseline;gap:12px}.freq.pair b{font-size:clamp(38px,11.5vw,58px)}
+.dot{display:inline-block;width:.15em;height:.15em;margin:0 .13em 0 .11em;background:currentColor;overflow:hidden;font-style:normal;text-indent:1em}
+.gauges{display:flex;flex-wrap:wrap;gap:14px 26px;border-top:1px solid #5c3f14;padding-top:14px;font:14px var(--mono)}.gauge{flex:1 1 130px;min-width:0}.gauge>div:first-child{display:flex;justify-content:space-between}.gauge span,.gauge small{color:var(--amber2)}.gauge strong{font-weight:400}.gauge.temp strong,.gauge.temp span{display:block;line-height:1.5}.meter{height:5px;background:#46300f;margin:6px 0 4px}.meter i{display:block;height:5px;background:var(--amber)}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.head span{font-size:14px;color:var(--sub)}.live .head span{color:var(--amber);font-weight:700}.steps{display:flex;flex-wrap:wrap;gap:14px}.step{flex:1 1 150px;min-width:0;border-top:3px solid var(--edge);padding-top:12px;overflow-wrap:anywhere}.live .step{border-color:var(--amber)}.step small{display:block;min-height:1.45em}.step strong{display:block;font-size:20px;line-height:1.3}
+.table{overflow:auto;max-height:520px}table{width:100%;min-width:640px;border-collapse:separate;border-spacing:0;text-align:left;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}thead th{position:sticky;top:0;background:var(--panel);color:var(--sub);font-size:13px;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--edge)}tbody th,tbody td{padding:9px 10px;border-bottom:1px solid #2b2f35}tbody tr:last-child>*{border-bottom:0}td small,th small{display:block;font-weight:400}.empty{color:var(--sub)}
+.mode{font-weight:700}.mode.p25{color:var(--blue)}.mode.ysf{color:var(--amber)}
+.service{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #2b2f35;font-size:14px}.service:last-child{border:0;padding-bottom:0}.service strong{text-align:right;overflow-wrap:anywhere;min-width:0}.service>span:first-child{flex:none;max-width:60%}.status{font-weight:700;text-transform:capitalize}.good{color:var(--good)}.muted{color:var(--sub)}.failed{color:var(--bad)}
+.weather .alert{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;margin:0 0 8px;background:#2a2d33;border-radius:6px}.alert small{display:block;color:inherit}.alert span{font-size:13px;white-space:nowrap}.alert.sev2{background:#3a2908;color:#ffd28d}.alert.sev3{background:#4c2706;color:#ffcfa0}.alert.sev4{background:#5a1a13;color:#ffd0c8}.alert.quiet{background:#24262b;color:var(--sub)}.weather .onair{color:var(--amber);font-weight:700;margin-bottom:8px}.weather .waiting{margin-bottom:8px}.weather .foot{display:block;margin-top:10px;font-size:13px}
+.linkrow{display:flex;flex-wrap:wrap;gap:10px}.linkrow+.linkrow{margin-top:18px}.linkrow label{flex:1 0 100%;margin:0 0 -5px}.linkrow input[name=target]{flex:1 1 150px;width:auto;min-width:0;margin:0}.linkrow small{flex:1 0 100%}
+footer{color:var(--sub);text-align:center;font-size:13px;padding:0 20px 24px}
+label{display:block;margin:0 0 14px;color:var(--sub);font-size:13px}label small{display:block;margin-top:4px}input,select,textarea{display:block;width:100%;min-height:44px;margin-top:5px;padding:9px 12px;background:#111316;color:var(--text);border:1px solid var(--edge);border-radius:6px;font:inherit;font-size:15px}textarea{font:13px var(--mono)}input::placeholder{color:#8f97a2;opacity:1}
+.check{display:flex;gap:10px;align-items:flex-start}.check input{flex:none;width:18px;min-height:0;height:18px;margin:2px 0 0;accent-color:var(--amber)}.check span{color:var(--text);font-size:14px}.bad input,.bad select,.bad textarea{border-color:var(--bad)}.error,label small.error{color:var(--bad)}
+.banner{background:#12301f;border:1px solid #2f6b4a;border-radius:8px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a1b16;border-color:#7b3d33;color:#ffd0c8}
+button{min-height:44px;background:var(--amber);color:#231500;border:1px solid transparent;border-radius:6px;padding:0 18px;font:700 15px system-ui,sans-serif;cursor:pointer}button:hover{background:#ffc573}button.secondary{background:transparent;color:var(--text);border-color:var(--edge);font-weight:400}button.secondary:hover{background:#2a2d33}button.link{background:none;border:0;padding:0;font-weight:400;font-size:13px;text-decoration:underline}
+.settings{display:flex;flex-direction:column;gap:16px}.settings h1{font-size:26px}.settings .banner{margin:0}.sub{font-weight:400;font-size:16px;color:var(--sub)}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.actions .hint{flex:1 1 260px}.hint{color:var(--sub);font-size:13px}.panel>.hint{margin-bottom:10px}.panel>.banner{margin-bottom:12px}p.error{margin-bottom:10px}.narrow{max-width:460px;width:100%}.weatherform .grid .panel{background:#15171a}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}details{margin-top:6px}summary{cursor:pointer;color:var(--amber);margin-bottom:12px}
+pre,code{background:#0b0c0e;border-radius:4px;padding:2px 6px}pre{padding:10px 12px}.updates{list-style:none;padding:0;margin:0 0 12px}.updates li{margin:0 0 8px}.updates .part{display:inline-block;min-width:90px;color:var(--sub)}.notes{white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto}
+@media(max-width:900px){.dash{display:flex;flex-direction:column;align-items:stretch}.col{display:contents}#live-side{display:contents}#live-top{order:1}.links{order:2}.weather{order:3}#live-bottom{order:4}#live-side>.panel:not(.weather){order:5}}
+@media(max-width:700px){.nav>div,main{padding-left:12px;padding-right:12px}.nav nav a{padding:11px 10px}.lcd{padding:16px}.grid,.cols{grid-template-columns:minmax(0,1fr)}}'''
 
 
-def render_bottom(metrics, history):
-    return f'''<h2 class="section">Wyse system</h2><div class="metrics">{metrics}</div>
-<section class="panel history"><h2>Recent calls</h2><div class="table"><table><thead><tr><th>Time</th><th>Mode</th><th>Station / ID</th><th>Source</th><th>Destination</th><th>Length</th><th>BER</th><th>Loss</th><th>Result</th></tr></thead><tbody>{history}</tbody></table></div></section>
-<footer>Local hotspot dashboard · Updated {esc(dt.datetime.now().strftime('%H:%M:%S'))} · Refreshes every 3 seconds</footer>'''
-
-
-CSS = '''*{box-sizing:border-box}body{margin:0;background:#10171b;color:#e9f1f1;font:15px system-ui,sans-serif;line-height:1.5}main{max-width:1160px;margin:auto;padding:34px 24px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-.04em}.sub{font-weight:400;font-size:18px;color:#91a7ad}.right{text-align:right}.right small,.metric small,td small{display:block;color:#93a6ad;font-size:12px}.eyebrow{font-weight:650;color:#82cbbb;font-size:12px;text-transform:uppercase;letter-spacing:.1em}.hero,.panel,.metric{background:#172328;border:1px solid #2b3c42;border-radius:12px;padding:20px}.hero{border-left:4px solid #5fc8b1;margin-bottom:16px}.hero h2{font-size:30px;margin:5px 0}.hero .onair{color:#efc66d}.hero p{color:#c2d2d4}.freq{display:flex;flex-wrap:wrap;gap:12px 26px;margin-top:17px;color:#92a7ad;font-size:13px}.freq strong{color:#e9f1f1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel h2,.section{font-size:18px;margin-bottom:12px}.service{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #2b3c42}.service span:first-child{color:#aebfc2}.status{display:inline-flex;white-space:nowrap;border-radius:100px;padding:2px 10px;background:#28353b;font-size:12px;font-weight:700}.good{color:#99e8c1;background:#214637}.muted{color:#b4c1c7}.break{overflow-wrap:anywhere;text-align:right}.section{margin:22px 0 10px}.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}.metric{padding:15px;min-width:0}.metric span{font-size:12px;color:#a8babf}.metric strong{font-size:22px;display:block;line-height:1.2;margin:8px 0}.meter{height:5px;border-radius:5px;background:#2c3b41;margin:8px 0}.meter i{display:block;background:#64c8ae;border-radius:5px;height:5px}.history{margin-top:22px;padding-bottom:0}.table{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:10px 12px;border-top:1px solid #2b3c42}th{color:#a6b8bf;font-size:12px}td{font-size:14px}.empty,footer{color:#93a6ad}footer{font-size:12px;margin:16px 0}.weather{margin-top:16px}.weather .alert{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 14px;margin:8px 0;background:#1d2b31;border-left:4px solid #6f8389;border-radius:8px}.weather .alert small{display:block;color:#aebfc2;font-size:13px}.weather .alert span{color:#c2d2d4;white-space:nowrap;font-size:13px}.alert.sev4{border-color:#ef6f5e}.alert.sev4 strong{color:#ffb4a8}.alert.sev3{border-color:#efa04f}.alert.sev2{border-color:#efc66d}.alert.quiet{opacity:.6}.weather .onair{color:#efc66d;font-weight:700;margin-bottom:6px}.weather .waiting{color:#c2d2d4;margin-bottom:6px}.weather .foot{display:block;color:#93a6ad;font-size:12px;margin-top:10px}@media(max-width:800px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}main{padding:22px 12px}.sub{display:block}.metric strong{font-size:19px}}'''
-
-
-def page(data, links=''):
-    # Only the live regions are replaced on refresh, so a search typed into the
-    # link manager is not wiped every 3 seconds.
-    top, bottom = render_parts(data)
+def head(title):
     return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Wyse hotspot</title><style>' + CSS + FORM_CSS + LINK_CSS + '</style></head><body><main id="dashboard">'
-            f'<div id="live-top">{top}</div>{links}<div id="live-bottom">{bottom}</div>'
-            '</main><script>async function refresh(){try{const r=await fetch("/status",{cache:"no-store"});'
-            'if(r.ok){const t=document.createElement("div");t.innerHTML=await r.text();'
-            'for(const id of ["live-top","live-bottom"]){const n=t.querySelector("#"+id);if(n)document.getElementById(id).innerHTML=n.innerHTML}}}'
-            'catch(e){}setTimeout(refresh,3000)}setTimeout(refresh,3000);'
-            # The link manager's result is a one-off notice; clear it once it has been seen.
-            'setTimeout(()=>document.querySelectorAll(".links .banner").forEach(b=>b.remove()),10000)</script></body></html>')
+            f'<title>{esc(title)}</title><style>{CSS}</style></head><body>')
 
 
-LINK_CSS = ('.links{margin-top:16px}.linkrow{display:grid;grid-template-columns:52px 1fr auto auto;gap:10px;align-items:center;'
-            'padding:12px 0;border-top:1px solid #2b3c42}.linkrow input[name=target]{margin:0}.linkrow small{grid-column:2/-1;color:#93a6ad;font-size:12px}'
-            '.mode{font-weight:700;color:#82cbbb}button.secondary{background:#28353b;color:#e9f1f1}.links .banner{margin:4px 0 12px}'
-            '@media(max-width:800px){.linkrow{grid-template-columns:1fr 1fr}.linkrow .mode,.linkrow input[name=target],.linkrow small{grid-column:1/-1}}')
+def nav(current, csrf='', live=''):
+    """Top bar. csrf is set only when signed in; live is the refreshed telemetry state."""
+    # Signed in, a plain #updates link jumps without reloading, which keeps unsaved settings.
+    updates = '/config#updates' if csrf else '/config?next=updates#updates'
+    links = ''.join(f'<a href="{url}"{" aria-current=page" if key == current else ""}>{text}</a>' for key, url, text in
+                    (('dashboard', '/', 'Dashboard'), ('settings', '/config', 'Settings'), ('updates', updates, 'Updates')))
+    sign = (f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{esc(csrf)}">'
+            '<button class="link">Sign out</button></form>' if csrf else
+            '<a href="/config?next=/">Sign in</a>' if current == 'dashboard' else '')
+    live = f'<div id="live-status">{live}</div>' if live else ''
+    return (f'<header class="nav"><div><div class="brand">WYSE HOTSPOT</div><nav aria-label="Main">{links}</nav>'
+            f'<div class="right">{live}{sign}</div></div></header>')
+
+
+# Only the live regions are replaced on refresh, and only when they changed, so a search typed
+# into the link manager and the activity list's scroll position survive.
+REFRESH = '''<script>const regions=["live-status","live-top","live-bottom","live-side"];
+async function refresh(){try{const r=await fetch("/status",{cache:"no-store"});if(!r.ok)throw 0;
+const t=document.createElement("div");t.innerHTML=await r.text();
+for(const id of regions){const n=t.querySelector("#"+id),o=document.getElementById(id);
+if(!n||n.innerHTML===o.innerHTML)continue;const s=o.querySelector(".table"),x=s?s.scrollLeft:0,y=s?s.scrollTop:0;
+o.innerHTML=n.innerHTML;const m=o.querySelector(".table");if(m){m.scrollLeft=x;m.scrollTop=y}}}
+catch(e){document.getElementById("live-status").innerHTML='<span class="led"></span>No answer from hotspot'}
+setTimeout(refresh,3000)}setTimeout(refresh,3000);
+setTimeout(()=>document.querySelectorAll(".links .banner").forEach(b=>b.remove()),10000)</script>'''
+
+
+def page(data, links='', csrf=''):
+    parts = render_parts(data)
+    return (head('Wyse hotspot') + nav('dashboard', csrf, parts['live-status']) +
+            '<main class="dash" id="dashboard"><h1 class="hidden">Hotspot dashboard</h1>'
+            f'<div class="col"><div id="live-top">{parts["live-top"]}</div><div id="live-bottom">{parts["live-bottom"]}</div></div>'
+            f'<div class="col">{links}<div id="live-side">{parts["live-side"]}</div></div></main>'
+            f'<footer>{esc(data["hostname"])} · {esc(data["ip"])}:8080 · Refreshes every 3 seconds</footer>{REFRESH}</body></html>')
 
 
 class Sessions:
@@ -620,7 +744,7 @@ def link_manager(data, session, settings, message=''):
     if not (data.get('p25', True) or data.get('ysf')):
         return ''
     if not session:
-        return ('<section class="panel links" id="links"><h2>Link manager</h2><p class="hint">'
+        return ('<section class="panel links" id="links"><h2>Link Manager</h2><p class="hint">'
                 '<a href="/config?next=/">Sign in</a> to change the P25 talkgroup or YSF room.</p></section>')
     note = f'<p class="banner{" error" if message.startswith("!") else ""}">{esc(message.lstrip("!"))}</p>' if message else ''
     rows = ''
@@ -629,8 +753,8 @@ def link_manager(data, session, settings, message=''):
         options = ''.join(f'<option value="{tg}">{esc(name or "TG " + str(tg))}</option>'
                           for tg, name in sorted(p25_names(settings).items()))
         rows += (f'<form method="post" action="/link" class="linkrow">{csrf}<input type="hidden" name="mode" value="p25">'
-                 '<span class="mode">P25</span>'
-                 '<input name="target" list="p25-list" placeholder="Search talkgroup name or number" autocomplete="off" required>'
+                 '<label for="p25-target"><b class="mode p25">P25</b> talkgroup</label>'
+                 '<input id="p25-target" name="target" list="p25-list" placeholder="Name or number" autocomplete="off" required>'
                  f'<datalist id="p25-list">{options}</datalist>'
                  '<button name="action" value="link">Link</button>'
                  f'<button name="action" value="unlink" class="secondary" formnovalidate>Back to TG {esc(settings["tg"])}</button>'
@@ -639,13 +763,13 @@ def link_manager(data, session, settings, message=''):
         options = ''.join(f'<option value="{esc(ident)}">{esc(name)} · {esc(desc)}</option>'
                           for ident, name, desc in link_rooms(settings))
         rows += (f'<form method="post" action="/link" class="linkrow">{csrf}<input type="hidden" name="mode" value="ysf">'
-                 '<span class="mode">YSF</span>'
-                 '<input name="target" list="ysf-list" placeholder="Search room name or number" autocomplete="off" required>'
+                 '<label for="ysf-target"><b class="mode ysf">YSF</b> room</label>'
+                 '<input id="ysf-target" name="target" list="ysf-list" placeholder="Name or number" autocomplete="off" required>'
                  f'<datalist id="ysf-list">{options}</datalist>'
                  '<button name="action" value="link">Link</button>'
                  '<button name="action" value="unlink" class="secondary" formnovalidate>Unlink</button>'
                  f'<small>Restarting the gateway returns to the startup room, {esc(settings.get("ysf_startup") or "none")}.</small></form>')
-    return f'<section class="panel links" id="links"><h2>Link manager</h2>{note}{rows}</section>'
+    return f'<section class="panel links" id="links"><h2>Link Manager</h2>{note}{rows}</section>'
 
 
 def submit_request(form, kind='hotspot', action=''):
@@ -678,15 +802,12 @@ def apply_result(request_id):
 
 
 def shell(title, body, script=''):
-    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{esc(title)}</title><style>{CSS}{FORM_CSS}</style></head><body><main>{body}</main>{script}</body></html>')
+    return head(title) + f'{body}</main>{script}</body></html>'
 
 
 def config_header(signed_in=False, csrf=''):
-    logout = (f'<form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{esc(csrf)}">'
-              '<button class="link">Sign out</button></form>') if signed_in else ''
-    return (f'<header><div><p class="eyebrow">Wyse hotspot</p><h1>Settings <span class="sub">{esc(socket.gethostname())}</span></h1></div>'
-            f'<div class="right"><small><a href="/">← Dashboard</a> {logout}</small></div></header>')
+    return (nav('settings', csrf if signed_in else '') +
+            f'<main class="settings"><h1>Settings <span class="sub">{esc(socket.gethostname())}</span></h1>')
 
 
 def login_page(message='', next_url='/config'):
@@ -913,7 +1034,7 @@ def updating_page(request_id, csrf):
               's=document.getElementById("state"),d=document.getElementById("detail");'
               'async function poll(){try{const r=await fetch("/config/result?id="+id,{cache:"no-store"});'
               'if(r.status===403){s.textContent="The dashboard restarted";'
-              'd.innerHTML="Sign in again to see how the update went: <a href=\"/config#updates\">Settings</a>.";return}'
+              'd.innerHTML="Sign in again to see how the update went: <a href=\'/config?next=updates#updates\'>Settings</a>.";return}'
               'if(r.status===200){const j=await r.json();d.textContent=j.message;'
               'if(!j.running){s.textContent=j.ok?"Update installed":"Update failed";return}}}catch(e){}'
               'if(Date.now()-t0>2700000){s.textContent="No answer from the hotspot";'
@@ -935,9 +1056,6 @@ def applying_page(request_id, csrf, heading='Applying settings…',
               'document.getElementById("detail").textContent="p25-hotspot-apply did not report back within a minute. As root, check: journalctl -u p25-hotspot-apply";return}'
               'setTimeout(poll,1000)}poll()</script>')
     return shell('Applying settings', body, script)
-
-
-FORM_CSS = '''.updatesform{margin-top:16px}.updates{list-style:none;padding:0;margin:0 0 12px}.updates li{margin:0 0 8px}.updates .part{display:inline-block;min-width:90px;color:#aebfc2}.notes{white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto}.weatherform{margin-top:16px}.weatherform>.grid{margin-top:8px}.weatherform .grid .panel{background:#142025}button.secondary{background:#28353b;color:#e9f1f1}a{color:#82cbbb}pre,code{background:#0d1316;border-radius:6px;padding:2px 6px}pre{padding:10px 12px}label{display:block;margin:0 0 14px;color:#aebfc2;font-size:13px}label small{display:block;color:#93a6ad;font-size:12px;margin-top:3px}input,select,textarea{display:block;width:100%;margin-top:5px;padding:9px 10px;background:#0f171b;color:#e9f1f1;border:1px solid #33464d;border-radius:8px;font:inherit}textarea{font:13px ui-monospace,monospace}input:focus,select:focus,textarea:focus{outline:2px solid #5fc8b1;border-color:transparent}.check{display:flex;gap:10px;align-items:flex-start}.check input{width:auto;margin:3px 0 0}.check span{color:#e9f1f1}.bad input,.bad select{border-color:#e48a7c}.error{color:#f0a597}.banner{background:#1d3a31;border:1px solid #2f6b58;border-radius:10px;padding:12px 16px;margin:0 0 16px}.banner.error{background:#3a221f;border-color:#7b3d33;color:#f6c4ba}button{background:#5fc8b1;color:#0d1a17;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:700;cursor:pointer}button.link{background:none;color:#82cbbb;padding:0;font-weight:400;font-size:12px}.inline{display:inline}.narrow{max-width:460px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.hint{color:#93a6ad;font-size:13px;margin-bottom:10px}details{margin-top:6px}summary{cursor:pointer;color:#82cbbb;margin-bottom:12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.grid .panel h2{margin-bottom:16px}.grid{row-gap:16px}'''
 
 
 def main():
@@ -990,6 +1108,20 @@ def main():
             self.end_headers()
             self.wfile.write(raw)
 
+        def font(self):
+            try:
+                raw = FONT_FILE.read_bytes()
+            except OSError:
+                self.send_error(404)  # The page falls back to a monospace font.
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'font/woff')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Cache-Control', 'public, max-age=604800')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            self.wfile.write(raw)
+
         def redirect(self, location, headers=()):
             self.send_response(303)
             self.send_header('Location', location)
@@ -1036,11 +1168,14 @@ def main():
                 else:
                     session = self.session() if Sessions.password_hash() else None
                     message = session.pop('flash', '') if session else ''
-                    self.reply(page(data, link_manager(data, session, hotspotconf.load(), message)))
+                    self.reply(page(data, link_manager(data, session, hotspotconf.load(), message),
+                                    session['csrf'] if session else ''))
+            elif path == '/doto.woff':
+                self.font()
             elif path == '/config':
                 session = self.session()
                 if not session or not Sessions.password_hash():
-                    self.reply(login_page(next_url='/' if parse_qs(query).get('next') == ['/'] else '/config'))
+                    self.reply(login_page(next_url=RETURN_TO.get(parse_qs(query).get('next', [''])[0], '/config')))
                     return
                 current = hotspotconf.load()
                 self.reply(settings_page(hotspotconf.form_values(current), session['csrf'], ports=hotspotconf.modem_ports()))
@@ -1063,7 +1198,7 @@ def main():
                 if not Sessions.password_hash():
                     self.reply(login_page(), code=403)
                     return
-                next_url = '/' if form.get('next') == '/' else '/config'
+                next_url = form.get('next') if form.get('next') in RETURN_TO.values() else '/config'
                 outcome = sessions.check_password(self.client_address[0], form.get('password', ''))
                 if outcome != 'ok':
                     message = 'Too many attempts. Wait a minute and try again.' if outcome == 'locked' else 'Incorrect password.'
