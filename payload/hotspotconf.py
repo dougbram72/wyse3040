@@ -47,6 +47,8 @@ DEFAULTS = {
     # A blank reflector address means "look the talkgroup up in the downloaded list".
     'tg': '10100', 'tg_name': '',
     'reflector_host': '', 'reflector_port': '',
+    # Address of a reflector's connected-nodes feed (see README); blank hides the dashboard panel.
+    'nodes_url': '',
     'radio_ids': [],
     'p25_enabled': True, 'ysf_enabled': False,
     # Open access: any P25 unit ID (MMDVM-Host OverrideUIDCheck), and YSF from own callsign only (SelfOnly).
@@ -59,6 +61,8 @@ DEFAULTS = {
 # YSF room names as YSFGateway matches them: "CC-Name", at most 16 characters.
 YSF_ROOM = r'[A-Za-z0-9][A-Za-z0-9 #()./:_+-]{0,15}'
 
+
+NODES_URL = r'https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?'
 
 # Modem keys in MMDVM-Host.ini: field -> (ini key, pattern).
 MODEM_FIELDS = {
@@ -259,6 +263,12 @@ def validate(form, ports, current_modem=''):
                 and 'reflector_host' not in errors):
             errors['reflector_host'] = (f"TG {values['tg']} is not in the downloaded reflector list. "
                                         'Enter its address, or pick a listed talkgroup.')
+
+    url = get('nodes_url')
+    if url == '' or re.fullmatch(NODES_URL, url, re.ASCII):
+        values['nodes_url'] = url
+    else:
+        errors['nodes_url'] = 'Enter a web address such as http://192.0.2.20:8080/nodes.json, or leave it blank.'
 
     room = get('ysf_startup')
     if room == '' or re.fullmatch(YSF_ROOM, room, re.ASCII):

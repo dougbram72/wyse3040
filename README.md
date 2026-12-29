@@ -49,6 +49,24 @@ replace in setup: callsign `N0CALL`, ID `1234567`, 438.800 MHz simplex, NAC 293.
 
 Pick a frequency allowed for hotspots in your local band plan.
 
+## Connected nodes
+
+If your reflector offers a node list, put its web address in **Connected nodes feed**
+on the settings page and the dashboard shows who is linked, refreshed every 15
+seconds. Leave it blank to hide the panel. MMDVM reflectors do not publish such a
+list themselves; the feed is a small JSON document for the reflector's own web
+server to produce:
+
+```json
+{"updated": 1798560000, "reflectors": [
+  {"mode": "P25", "name": "My Reflector", "running": true,
+   "nodes": [{"callsign": "N0CALL", "where": "you"}]}]}
+```
+
+`updated` is Unix time. `where` is `you` (the node at the requester's own address),
+`local`, `internet` or blank. The dashboard is open to the whole LAN, so leave
+IP addresses out of the feed.
+
 ## Updates
 
 You don't need a new ISO to update. On the settings page, **Software updates**

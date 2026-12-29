@@ -12,6 +12,7 @@ import hmac
 import configparser
 import datetime as dt
 import html
+import http.client
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -50,6 +52,9 @@ HOSTS_DIR = Path(os.environ.get('P25_HOTSPOT_HOSTS', '/var/lib/p25-hotspot-hosts
 YSF_HOSTS = (HOSTS_DIR / 'YSFHosts.json', hotspotconf.CONFIG / 'YSFHosts.json')
 P25_NAMES = HOSTS_DIR / 'P25Names.json'
 HISTORY = 50
+NODES_SECONDS = 15
+NODES_STALE = 90
+NODES_SHOWN = 100
 # Dot-matrix display font (Doto, SIL OFL), served locally so the page needs no internet.
 FONT_FILE = Path(__file__).resolve().parent / 'Doto-subset.woff'
 SYSTEM_CGROUP = Path('/sys/fs/cgroup/system.slice')
@@ -143,6 +148,76 @@ def service_statuses():
         elif 'populated 0' in events or (SYSTEM_CGROUP.is_dir() and not group.exists()):
             statuses[service] = 'inactive'
     return statuses
+
+
+def clean_nodes(feed):
+    """A reflector's nodes feed reduced to the known fields; raises ValueError if it is not one."""
+    if not isinstance(feed, dict) or not isinstance(feed.get('reflectors'), list):
+        raise ValueError('not a nodes feed')
+
+    def text(value, size):
+        return ''.join(c for c in str(value or '') if c.isprintable()).strip()[:size]
+
+    groups = []
+    for item in feed['reflectors'][:8]:
+        if not isinstance(item, dict) or not isinstance(item.get('nodes'), list):
+            raise ValueError('not a nodes feed')
+        nodes = [{'callsign': text(n.get('callsign'), 16) or '?',
+                  'where': n.get('where') if n.get('where') in ('you', 'local', 'internet') else ''}
+                 for n in item['nodes'] if isinstance(n, dict)]
+        nodes.sort(key=lambda n: (n['where'] != 'you', n['callsign']))
+        groups.append({'mode': text(item.get('mode'), 8), 'name': text(item.get('name'), 32),
+                       'running': item.get('running') is not False,
+                       'count': len(nodes), 'nodes': nodes[:NODES_SHOWN]})
+    updated = feed.get('updated')
+    # A time that is missing, not finite or in the future counts as unknown.
+    known = isinstance(updated, (int, float)) and 0 < updated < time.time() + 86400
+    return {'updated': updated if known else 0, 'reflectors': groups}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class ConnectedNodes:
+    """Polls the reflector's connected-nodes feed in the background."""
+    lock = threading.Lock()
+    url, feed, fetched = '', None, 0.0
+
+    @classmethod
+    def poll(cls, url):
+        feed = None
+        try:
+            with urllib.request.build_opener(NoRedirect).open(url, timeout=5) as response:
+                feed = clean_nodes(json.loads(response.read(256 * 1024)))
+        except (OSError, ValueError, RecursionError, http.client.HTTPException) as error:
+            logging.debug('Connected nodes feed: %s', error)
+        with cls.lock:
+            if url != cls.url:
+                cls.url, cls.feed, cls.fetched = url, None, 0.0
+            if feed:
+                cls.feed, cls.fetched = feed, time.time()
+
+    @classmethod
+    def run(cls):
+        while True:
+            try:
+                url = hotspotconf.load().get('nodes_url')
+                if url:
+                    cls.poll(url)
+            except Exception:  # This thread is never restarted, so nothing may end it.
+                logging.exception('Connected nodes poll failed')
+            time.sleep(NODES_SECONDS)
+
+    @classmethod
+    def status(cls, url):
+        """None when no feed is set; otherwise the last feed, or no reflectors if it is too old."""
+        if not url:
+            return None
+        with cls.lock:
+            fresh = cls.feed and url == cls.url and time.time() - cls.fetched < NODES_STALE
+            return cls.feed if fresh else {'updated': 0, 'reflectors': None}
 
 
 class Dashboard:
@@ -296,6 +371,7 @@ class Dashboard:
                      'load': read_text('/proc/loadavg').split()[:3],
                      'memory_used': used, 'memory_total': total,
                      'disk_used': disk.used, 'disk_total': disk.total, 'uptime': uptime,
+                     'nodes': ConnectedNodes.status(settings.get('nodes_url')),
                      'weather': weather_status()})
         return data
 
@@ -495,6 +571,31 @@ def history_panel(calls):
             f'<table><thead><tr>{heads}</tr></thead><tbody>{body}</tbody></table></div></section>')
 
 
+def nodes_panel(nodes):
+    """Who is linked to the reflector; empty unless a feed address is set."""
+    if nodes is None:
+        return ''
+    if nodes['reflectors'] is None:
+        body = '<p class="hint">The reflector’s list is unavailable. Trying again every few seconds.</p>'
+    else:
+        body = ''
+        for group in nodes['reflectors']:
+            kind = 'ysf' if group['mode'] == 'YSF' else 'p25'
+            count = f"{group['count']} connected" if group['running'] else 'Reflector not running'
+            rows = ''.join(service_row(n['callsign'], f'<small>{WHERE.get(n["where"], "")}</small>') for n in group['nodes'])
+            if group['count'] > len(group['nodes']):
+                rows += f'<p class="hint">and {group["count"] - len(group["nodes"])} more</p>'
+            body += (f'<div class="nodes"><div class="head"><h3><b class="mode {kind}">{esc(group["mode"])}</b> {esc(group["name"])}</h3>'
+                     f'<span>{count}</span></div>{rows}</div>')
+        body = body or '<p class="hint">The reflector lists no nodes.</p>'
+        if nodes['updated'] and time.time() - nodes['updated'] > 300:
+            body += f'<small class="foot">List last updated {esc(time.strftime("%b %d %H:%M", time.localtime(nodes["updated"])))}</small>'
+    return f'<section class="panel nodespanel"><h2>Connected Nodes</h2>{body}</section>'
+
+
+WHERE = {'you': 'This hotspot', 'local': 'Local network', 'internet': 'Internet'}
+
+
 def side_panels(data):
     services = data['services']
     p25, ysf = data.get('p25', True), data.get('ysf')
@@ -510,7 +611,7 @@ def side_panels(data):
     if ysf:
         details.append(('YSF startup room', data.get('ysf_startup') or '—'))
     details += [('Modem', data['port']), ('OLED acknowledgements', data['oled_messages']), ('Address', f"{data['ip']}:8080")]
-    return (weather_panel(data.get('weather')) + f'<section class="panel"><h2>Services</h2>{rows}</section>'
+    return (nodes_panel(data.get('nodes')) + weather_panel(data.get('weather')) + f'<section class="panel"><h2>Services</h2>{rows}</section>'
             '<section class="panel"><h2>Details</h2>' + ''.join(service_row(k, f'<strong>{esc(v)}</strong>') for k, v in details) + '</section>')
 
 
@@ -544,6 +645,7 @@ main{max-width:1240px;margin:auto;padding:18px 20px 28px}.dash{display:grid;grid
 .service{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #2b2f35;font-size:14px}.service:last-child{border:0;padding-bottom:0}.service strong{text-align:right;overflow-wrap:anywhere;min-width:0}.service>span:first-child{flex:none;max-width:60%}.status{font-weight:700;text-transform:capitalize}.good{color:var(--good)}.muted{color:var(--sub)}.failed{color:var(--bad)}
 .weather .alert{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;margin:0 0 8px;background:#2a2d33;border-radius:6px}.alert small{display:block;color:inherit}.alert span{font-size:13px;white-space:nowrap}.alert.sev2{background:#3a2908;color:#ffd28d}.alert.sev3{background:#4c2706;color:#ffcfa0}.alert.sev4{background:#5a1a13;color:#ffd0c8}.alert.quiet{background:#24262b;color:var(--sub)}.weather .onair{color:var(--amber);font-weight:700;margin-bottom:8px}.weather .waiting{margin-bottom:8px}.weather .foot{display:block;margin-top:10px;font-size:13px}
 .linkrow{display:flex;flex-wrap:wrap;gap:10px}.linkrow+.linkrow{margin-top:18px}.linkrow label{flex:1 0 100%;margin:0 0 -5px}.linkrow input[name=target]{flex:1 1 150px;width:auto;min-width:0;margin:0}.linkrow small{flex:1 0 100%}
+.nodes+.nodes{margin-top:16px}.nodes h3{margin:0;font-size:14px;font-weight:600;overflow-wrap:anywhere}.nodes .head span{font-size:13px;white-space:nowrap}
 footer{color:var(--sub);text-align:center;font-size:13px;padding:0 20px 24px}
 label{display:block;margin:0 0 14px;color:var(--sub);font-size:13px}label small{display:block;margin-top:4px}input,select,textarea{display:block;width:100%;min-height:44px;margin-top:5px;padding:9px 12px;background:#111316;color:var(--text);border:1px solid var(--edge);border-radius:6px;font:inherit;font-size:15px}textarea{font:13px var(--mono)}input::placeholder{color:#8f97a2;opacity:1}
 .check{display:flex;gap:10px;align-items:flex-start}.check input{flex:none;width:18px;min-height:0;height:18px;margin:2px 0 0;accent-color:var(--amber)}.check span{color:var(--text);font-size:14px}.bad input,.bad select,.bad textarea{border-color:var(--bad)}.error,label small.error{color:var(--bad)}
@@ -551,7 +653,7 @@ label{display:block;margin:0 0 14px;color:var(--sub);font-size:13px}label small{
 button{min-height:44px;background:var(--amber);color:#231500;border:1px solid transparent;border-radius:6px;padding:0 18px;font:700 15px system-ui,sans-serif;cursor:pointer}button:hover{background:#ffc573}button.secondary{background:transparent;color:var(--text);border-color:var(--edge);font-weight:400}button.secondary:hover{background:#2a2d33}button.link{background:none;border:0;padding:0;font-weight:400;font-size:13px;text-decoration:underline}
 .settings{display:flex;flex-direction:column;gap:16px}.settings h1{font-size:26px}.settings .banner{margin:0}.sub{font-weight:400;font-size:16px;color:var(--sub)}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ids,.actions{margin-top:16px}.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.actions .hint{flex:1 1 260px}.hint{color:var(--sub);font-size:13px}.panel>.hint{margin-bottom:10px}.panel>.banner{margin-bottom:12px}p.error{margin-bottom:10px}.narrow{max-width:460px;width:100%}.weatherform .grid .panel{background:#15171a}.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}details{margin-top:6px}summary{cursor:pointer;color:var(--amber);margin-bottom:12px}
 pre,code{background:#0b0c0e;border-radius:4px;padding:2px 6px}pre{padding:10px 12px}.updates{list-style:none;padding:0;margin:0 0 12px}.updates li{margin:0 0 8px}.updates .part{display:inline-block;min-width:90px;color:var(--sub)}.notes{white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto}
-@media(max-width:900px){.dash{display:flex;flex-direction:column;align-items:stretch}.col{display:contents}#live-side{display:contents}#live-top{order:1}.links{order:2}.weather{order:3}#live-bottom{order:4}#live-side>.panel:not(.weather){order:5}}
+@media(max-width:900px){.dash{display:flex;flex-direction:column;align-items:stretch}.col{display:contents}#live-side{display:contents}#live-top{order:1}.links{order:2}.nodespanel,.weather{order:3}#live-bottom{order:4}#live-side>.panel:not(.weather,.nodespanel){order:5}}
 @media(max-width:700px){.nav>div,main{padding-left:12px;padding-right:12px}.nav nav a{padding:11px 10px}.lcd{padding:16px}.grid,.cols{grid-template-columns:minmax(0,1fr)}}'''
 
 
@@ -653,7 +755,7 @@ class Sessions:
 
 
 FORM_FIELDS = ('callsign', 'radio_id', 'duplex', 'rx', 'tx', 'nac', 'modem', 'baud', 'oled', 'enabled',
-               'p25_enabled', 'tg', 'tg_name', 'reflector_host', 'reflector_port', 'radio_ids',
+               'p25_enabled', 'tg', 'tg_name', 'reflector_host', 'reflector_port', 'nodes_url', 'radio_ids',
                'ysf_enabled', 'ysf_startup', 'ysf_revert', 'ysf_tx_level', 'p25_any_id', 'ysf_self_only',
                'parrot', *hotspotconf.MODEM_FIELDS)
 
@@ -883,6 +985,8 @@ def settings_page(form, csrf, errors=None, ports=(), message='', weather=None):
             + text('reflector_host', 'Reflector address',
                    'Optional; blank uses the reflector list. Fill in for a private or unlisted reflector')
             + text('reflector_port', 'Reflector UDP port', 'Needed only with an address, usually 41000', inputmode='numeric')
+            + text('nodes_url', 'Connected nodes feed',
+                   'Optional web address of a reflector’s node list, for the Connected Nodes panel; blank hides it', inputmode='url')
             + '</section>'
             '<section class="panel"><h2>YSF (System Fusion)</h2>'
             + check('ysf_enabled', 'YSF mode', 'Shares the frequency with P25; the modem follows whichever mode it hears')
@@ -1091,6 +1195,8 @@ def main():
     dashboard.client = client
     client.connect_async(broker, 1883, 30)
     client.loop_start()
+
+    threading.Thread(target=ConnectedNodes.run, daemon=True).start()
 
     sessions = Sessions()
 

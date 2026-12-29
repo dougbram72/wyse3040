@@ -398,6 +398,68 @@ check('Idle, listening' in dash.render(dict(data, enabled=True)) and 'RF is off'
 check('RF is off' in dash.render(dict(data, enabled=False)) and 'Idle, listening' not in dash.render(dict(data, enabled=False)),
       'RF off is not shown as listening')
 check('<b class="mode ysf">YSF</b>' in page and 'US-JSS-PARROT' in page and 'TG 40046' in page, 'history renders both modes')
+# Connected nodes feed
+import http.server, threading
+feed = {'updated': time.time(), 'reflectors': [
+    {'mode': 'P25', 'name': 'Test <b>', 'running': True, 'nodes': [{'callsign': 'N0CALL', 'where': 'you', 'address': '203.0.113.9'},
+                                                                 {'callsign': '<script>', 'where': 'evil'}, 'junk']},
+    {'mode': 'YSF', 'name': 'Room', 'running': False, 'nodes': []}]}
+answer = {'code': 200, 'body': json.dumps(feed).encode()}
+
+
+class Feed(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(answer['code'])
+        self.send_header('Location', '/elsewhere')
+        self.send_header('Content-Length', str(len(answer['body'])))
+        self.end_headers()
+        self.wfile.write(answer['body'])
+
+    def log_message(self, *args):
+        pass
+
+
+feeder = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Feed)
+threading.Thread(target=feeder.serve_forever, daemon=True).start()
+url, nodes = f'http://127.0.0.1:{feeder.server_port}/nodes.json', dash.ConnectedNodes
+check(nodes.status('') is None and 'Connected Nodes' not in dash.render(dict(data, nodes=None)), 'no feed set: no nodes panel')
+nodes.poll(url)
+shown = dash.render(dict(data, nodes=nodes.status(url)))
+check('2 connected' in shown and 'This hotspot' in shown and 'Reflector not running' in shown, 'nodes panel lists both reflectors')
+check('&lt;script&gt;' in shown and '<script>' not in shown and 'Test &lt;b&gt;' in shown and '203.0.113.9' not in json.dumps(nodes.status(url)),
+      'feed text escaped, unknown fields dropped')
+for label, code, body in (('not JSON', 200, b'<html>'), ('wrong shape', 200, b'{"reflectors": [1]}'), ('redirect', 302, b''), ('error', 500, b'')):
+    answer.update(code=code, body=body)
+    nodes.poll(url)
+    check(nodes.status(url)['reflectors'], f'last list kept briefly after a bad answer: {label}')
+nested = b'{"reflectors": ' + b'[' * 100000 + b']' * 100000 + b'}'
+answer.update(code=200, body=nested)
+try:
+    nodes.poll(url)
+    survived = True
+except RecursionError:
+    survived = False
+check(survived, 'deeply nested feed does not stop the poller')
+for label, stamp in (('huge negative', -1e30), ('huge', 1e300), ('infinite', float('inf')), ('not a number', float('nan'))):
+    try:
+        old = dash.clean_nodes(dict(feed, updated=stamp))
+        ok = 'Connected Nodes' in dash.render(dict(data, nodes=old))
+    except (OverflowError, ValueError, OSError):
+        ok = False
+    check(ok, f'bad feed time does not break the page: {label}')
+many = [{'callsign': f'T{i}EST', 'where': 'internet'} for i in range(450)] + [{'callsign': 'N0CALL', 'where': 'you'}]
+big = dash.clean_nodes({'updated': time.time(), 'reflectors': [{'mode': 'P25', 'name': 'Big', 'nodes': many}]})
+shown = dash.render(dict(data, nodes=big))
+check('451 connected' in shown and 'This hotspot' in shown and '351 more' in shown, 'long node list: true count, own hotspot kept, rest summarised')
+nodes.fetched -= 1000
+check(nodes.status(url)['reflectors'] is None and 'unavailable' in dash.render(dict(data, nodes=nodes.status(url))), 'old list shown as unavailable')
+check(nodes.status('http://other.example/')['reflectors'] is None, 'changing the address drops the old list')
+feeder.shutdown()
+good_url = dict(new, nodes_url='http://192.0.2.20:8080/nodes.json')
+check(hc.validate(good_url, [PORT_ID])[0].get('nodes_url') == good_url['nodes_url'] and hc.validate(new, [PORT_ID])[0]['nodes_url'] == '',
+      'nodes feed address accepted, blank by default')
+check(all('nodes_url' in hc.validate(dict(new, nodes_url=u), [PORT_ID])[1] for u in ('file:///etc/passwd', 'http://a:b@c/', 'x\ny', 'ftp://a/')),
+      'unsafe nodes feed addresses refused')
 d.event('ysf-gateway/json', json.dumps({'link': {'action': 'unlinked', 'reason': 'x'}}).encode())
 check(d.ysf_room is None, 'unlink clears room')
 d.event('p25-gateway/json', json.dumps({'link': {'action': 'linking', 'reason': 'remote', 'talkgroup': 10100}}).encode())
